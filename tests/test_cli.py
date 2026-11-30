@@ -699,3 +699,42 @@ def _zeroing_correct_kmers(values, starts, source, target, threshold, strand, mi
 def test_correct_bigwigs_requires_sites(tmp_path):
     with pytest.raises(ValueError, match="Either bed6_fname, motif_beds"):
         cli.correct_bigwigs({"+": "a", "-": "b"}, {"+": "c", "-": "d"}, [("chr1", 5)])
+
+
+def test_workers_are_capped_by_tasks_not_chromosomes(monkeypatch):
+    monkeypatch.setenv("NUMBA_NUM_THREADS", "16")
+    assert cli.chunk_count([248_956_422], 10_000_000) == 25
+    assert cli.chunk_count([248_956_422, 5, None, 0], 10_000_000) == 28
+    assert cli.chunk_count([248_956_422, 5], 0) == cli.chunk_count([1, 5], None) == 2
+    assert cli.chunk_count([10_000_000, 10_000_001], 10_000_000) == 3
+    # One long chromosome in 25 chunks still gets the workers asked for.
+    assert cli.resolve_chrom_workers(16, 25) == 16
+    assert cli.resolve_chrom_workers("auto", 25) == 4
+    assert cli.resolve_chrom_workers(16, 1) == cli.resolve_chrom_workers("auto", 1) == 1
+    assert cli.resolve_chrom_workers(4, 0) == 1
+
+
+@pytest.mark.parametrize("chunk_size,expected", [(1_500, 4), (0, 1)])
+def test_one_chromosome_fans_out_over_its_chunks(tmp_path, monkeypatch, chunk_size, expected):
+    from test_chunking import SPECS, random_genome, spiky_bigwigs
+    from kackle.motifs import FastaMotifSiteProvider
+
+    chrom_sizes = [("chr1", 20_000)]
+    fasta = random_genome(tmp_path, chrom_sizes)
+    inputs = spiky_bigwigs(tmp_path, chrom_sizes, fasta)
+    seen = {}
+    real = cli._run_chromosomes
+
+    def spy(task, task_args, chroms, chrom_workers, *rest):
+        seen["workers"], seen["tasks"] = chrom_workers, len(chroms)
+        assert all(args[6] == (chrom_workers > 1) for args in task_args.values())
+        return real(task, task_args, chroms, chrom_workers, *rest)
+
+    monkeypatch.setattr(cli, "_run_chromosomes", spy)
+    cli.correct_bigwigs(
+        inputs, {s: tmp_path / f"out{s}.bw" for s in "+-"}, chrom_sizes,
+        motif_site_provider=FastaMotifSiteProvider(fasta, SPECS),
+        chrom_workers=4, worker_backend="thread", chunk_size=chunk_size, verbose=False,
+    )
+    assert seen["tasks"] >= (10 if chunk_size else 1)
+    assert seen["workers"] == expected

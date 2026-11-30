@@ -188,7 +188,8 @@ silently skipped, not errored on.
 
 Two independent levels of parallelism interact and must not oversubscribe CPUs:
 - **Cross-chromosome**: `chrom_workers` (thread- or process-pool) over chromosome chunks.
-  `auto` resolves to `min(chrom_count, thread_budget(), 4)`. Process pools use the `spawn` context:
+  `auto` resolves to `min(task_count, thread_budget(), 4)`, and an explicit `-w N` is capped at
+  `task_count`: chunks (`chunk_count()`, the planned regions inside `correct_bigwigs`), not chromosomes. Process pools use the `spawn` context:
   the parent holds figwig writer threads, and forking a multi-threaded process crashes workers.
 - **Within-chromosome (numba)**: `numba_threads`, set per worker via `numba.set_num_threads()`.
   `auto` divides `thread_budget()` (honors `NUMBA_NUM_THREADS` env var, else `available_cpus()`: the
