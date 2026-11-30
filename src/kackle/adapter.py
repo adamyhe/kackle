@@ -25,6 +25,7 @@ import numpy as np
 
 from kackle.computation import adapter_candidates, sequence_codes
 from kackle.motifs import MotifSpec, thread_fasta
+from kackle.site_cache import CachedSitesMixin
 
 STRANDS = ("+", "-")
 
@@ -150,7 +151,7 @@ def parse_tiers(text):
 
 
 @dataclass
-class AdapterSiteProvider:
+class AdapterSiteProvider(CachedSitesMixin):
     """Locate adapter look-alike sites one chromosome (or region) at a time.
 
     Sites come back as one ``{strand: starts}`` dict per threshold tier
@@ -168,6 +169,10 @@ class AdapterSiteProvider:
     (``pass_min_reads``; ``None`` means the run's ``min_reads``) does not
     affect which tier a site goes to. Only windows that fit
     entirely inside the chromosome are reported.
+
+    With ``site_cache_dir``, each site's match lengths are cached (see
+    :mod:`kackle.site_cache`), not its tier, so one cache serves any
+    ``tiers`` and ``threshold``.
     """
 
     fasta_fname: str
@@ -177,6 +182,7 @@ class AdapterSiteProvider:
     threshold: float = 10.0
     base_min_reads: object = DEFAULT_BASE_MIN_READS
     both_strands: bool = True
+    site_cache_dir: str | None = None
     bed6_fnames: None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
@@ -199,6 +205,26 @@ class AdapterSiteProvider:
         thread_fasta(self.fasta_fname)  # build the .fai in the parent
         spec = MotifSpec(self.adapter, len(self.min_match) - 1)
         self.motif_specs = [spec] * (1 + len(self.tiers))
+        self._init_site_cache()
+
+    def _site_identity(self):
+        return {
+            "kind": "adapter",
+            "adapter": self.adapter,
+            "min_match": list(self.min_match),
+            "both_strands": self.both_strands,
+        }
+
+    def _live_tables(self, chrom):
+        found = self._candidates(chrom, 0, 1 << 62, STRANDS)
+        return [(s, {"starts": found[s][0], "lengths": found[s][1]}) for s in STRANDS]
+
+    def _from_tables(self, tables):
+        out = [{} for _ in self.motif_specs]
+        for strand, columns in tables:
+            for tier, arr in enumerate(self._split(columns["starts"], columns["lengths"])):
+                out[tier][strand] = arr
+        return out
 
     @property
     def pass_thresholds(self):
@@ -239,31 +265,41 @@ class AdapterSiteProvider:
     def starts_for_region(self, chrom, start, end, strands=None):
         """Sites whose window starts in ``[start, end)``, one dict per tier."""
         wanted = STRANDS if strands is None else tuple(strands)
+        cached = self._cached(chrom, int(start), int(end), wanted)
+        if cached is not None:
+            return cached
+        return self._from_tables(
+            [(s, {"starts": p, "lengths": n}) for s, (p, n) in
+             self._candidates(chrom, start, end, wanted).items()]
+        )
+
+    def _candidates(self, chrom, start, end, wanted):
+        """``{strand: (starts, match lengths)}`` for windows starting in ``[start, end)``.
+
+        Strands not in ``wanted`` (and minus without ``both_strands``) are empty.
+        """
         k = len(self.adapter)
+        budgets = len(self.min_match)
         fasta = thread_fasta(self.fasta_fname)  # per-thread handle: safe across threads
         if chrom not in fasta:
             raise KeyError(f"Chromosome {chrom!r} not found in {self.fasta_fname}")
         length = len(fasta[chrom])
         start = max(0, int(start))
         end = min(int(end), length - k + 1)
-        empty = np.empty(0, dtype=np.int64)
-        out = [{s: empty for s in STRANDS} for _ in self.motif_specs]
+        empty = (np.empty(0, dtype=np.int64), np.empty((0, budgets), dtype=np.int8))
+        out = dict.fromkeys(STRANDS, empty)
         if end <= start:
             return out
         seq = sequence_masks(str(fasta[chrom][start : end + k - 1]))
         min_match = np.array(self.min_match, dtype=np.int64)
-        by_strand = {}
         if "+" in wanted:
             pos, lengths = adapter_candidates(seq, self._masks, min_match, self.skip, False)
-            by_strand["+"] = self._split(pos + start, lengths)
+            out["+"] = (pos + start, lengths)
         if "-" in wanted and self.both_strands:
             # Matched on the reverse complement in place, with complemented
             # adapter masks; starts are genomic window starts, already sorted.
             pos, lengths = adapter_candidates(seq, self._rc_masks, min_match, self.skip, True)
-            by_strand["-"] = self._split(pos + start, lengths)
-        for strand, arrays in by_strand.items():
-            for tier, arr in enumerate(arrays):
-                out[tier][strand] = arr
+            out["-"] = (pos + start, lengths)
         return out
 
     def starts_for_chrom(self, chrom, strands=None):

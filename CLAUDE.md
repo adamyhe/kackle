@@ -48,7 +48,8 @@ many bases, default 10 Mb; `0` = whole chromosomes; `kackle-metaplot` has it too
 `--worker-backend` (`process` default, spawned, or `thread`),
 `--numba-threads` (default `auto`), `-k/--motif KMER[:MISMATCHES]` (repeatable, FASTA mode only,
 defaults to `TGG:0` then `TGGAA:1`), `--out-bed6-prefix` (dump generated FASTA-mode motif sites),
-`--resample` (`base`, the default since 0.3.0, or `window`), `--adapter SEQ` (FASTA mode, replaces
+`--resample` (`base`, the default since 0.3.0, or `window`), `--site-cache DIR` (FASTA mode,
+default `$KACKLE_SITE_CACHE`; see `site_cache.py`), `--adapter SEQ` (FASTA mode, replaces
 `-k`; needs `--resample base`) with `--adapter-min-match` (default `3,5`) and `--adapter-tiers`
 (`LEN[/MAXMM][:FOLD[:MINREADS]]`, default `3/0,4/0:7,8:5,10:3`; no FOLD = `-r`; MINREADS overrides
 `--min-reads` per tier) and `--adapter-base-min-reads` (default 2, for sites in no tier),
@@ -88,6 +89,15 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   chunk planning and region reads work unchanged. Its `pass_thresholds` attribute tells the pipeline
   to screen all tiers together in one pass. A site goes to the qualifying tier with the lowest fold.
   Not supported by `kmer_resample`.
+- `site_cache.py` — `--site-cache`: `SiteCache` stores each chromosome's located sites as `.npy`
+  tables (sorted `starts` plus aligned columns, e.g. adapter match lengths) under an entry named
+  by a hash of the provider's site settings, the FASTA's content hash (`fasta_fingerprint`,
+  memoized by file stat under `fasta/`), and `FORMAT`; regions are served by binary search over
+  memory-mapped starts. `CachedSitesMixin` gives both providers `site_cache_dir` and
+  `prepare_site_cache(chroms)`, which `correct_bigwigs` calls in the parent before planning
+  chunks; uncached chromosomes are located as usual. The adapter provider caches match lengths,
+  not tiers, so tiers and thresholds are free to change. Bump `FORMAT` whenever a matcher's
+  output or the stored layout changes, or old entries will be served.
 - `bigwig.py` — the only boundary between in-memory dense arrays/sparse DataFrames and on-disk
   bigWig files, via `figwig` (`BigWigReader`, and `open_bigwig_writer` / `write_chrom_intervals`
   for streaming per-chromosome writes, or `write_bigwig` for a whole DataFrame).

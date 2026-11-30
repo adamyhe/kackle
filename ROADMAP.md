@@ -198,13 +198,15 @@ For many samples (e.g. reprocessing a large collection):
   took 23 s, about 6 s per sample and 87 CPU-s each, against 7.7 s per sample
   one at a time at `-w 16`. CPU per sample, not wall time per run, is the
   cost that adds up.
+- **Share a site cache** (`--site-cache DIR` or `KACKLE_SITE_CACHE`). In
+  paired runs on one node it took a sample from 140 to 109 CPU-s (4 at once,
+  `-w 4`), and from 8.2 to 6.4 s per sample with 16 runs at once at `-w 1`.
+  Wall times vary by about 40% between jobs on shared nodes, so compare
+  within one job.
 
 Remaining, roughly in order of payoff:
 
-1. **Locate sites once per genome.** Location is still about 25 CPU-s per
-   sample in motif mode (50 in adapter mode) and doesn't depend on the
-   sample. A binary per-genome site cache would remove it; BED6 text (`-b`)
-   is not the answer, since parsing 230M rows is likely slower than locating.
+1. ~~**Locate sites once per genome.**~~ Done: `--site-cache` (Unreleased).
 2. **Dense float64 reads.** Each chunk's strand is read as a dense float64
    array and converted to int32 (about 120 MB per 10 Mb chunk). Reading as
    int32 directly, or reading covered intervals, would cut the per-worker

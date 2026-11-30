@@ -27,6 +27,8 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from kackle.site_cache import CachedSitesMixin
+
 
 DNA_ALPHABET = ("A", "C", "G", "T")
 RC_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
@@ -390,13 +392,17 @@ class MotifSpec:
 
 
 @dataclass
-class FastaMotifSiteProvider:
+class FastaMotifSiteProvider(CachedSitesMixin):
     """Locate motif BED rows for one chromosome at a time.
 
     The provider reads only the requested FASTA record with pyfaidx and returns
     an ordered list of BED6 DataFrames, one per motif spec. That preserves
     kackle's sequential short-then-long correction behavior without holding
     whole-genome motif locations in memory.
+
+    With ``site_cache_dir``, sites of chromosomes stored there (see
+    :meth:`prepare_site_cache` and :mod:`kackle.site_cache`) are read from
+    the cache instead of located.
     """
 
     fasta_fname: str
@@ -404,6 +410,7 @@ class FastaMotifSiteProvider:
     both_strands: bool = True
     match_backend: MatchBackend = "auto"
     bed6_fnames: list[str] | None = None
+    site_cache_dir: str | None = None
     _written_chroms: set[str] = field(default_factory=set, init=False, repr=False)
 
     def __post_init__(self):
@@ -425,6 +432,35 @@ class FastaMotifSiteProvider:
                 raise ValueError("bed6_fnames must match motif_specs length")
             for bed6_fname in self.bed6_fnames:
                 open(bed6_fname, "w").close()
+        self._init_site_cache()
+
+    def _site_identity(self):
+        return {
+            "kind": "motif",
+            "specs": [[spec.motif, spec.max_mismatches] for spec in self.motif_specs],
+            "both_strands": self.both_strands,
+        }
+
+    def _live_tables(self, chrom):
+        spec_starts = self._locate(self.sequence(chrom), STRANDS)
+        return [
+            (strand, {"starts": starts[strand]})
+            for starts in spec_starts
+            for strand in STRANDS
+        ]
+
+    def _from_tables(self, tables):
+        return [
+            {strand: columns["starts"] for strand, columns in tables[i : i + len(STRANDS)]}
+            for i in range(0, len(tables), len(STRANDS))
+        ]
+
+    def _strands(self, strands):
+        if strands is None:
+            return STRANDS if self.both_strands else ("+",)
+        if not self.both_strands:
+            return tuple(s for s in strands if s == "+")
+        return tuple(strands)
 
     def _record(self, chrom):
         fasta = thread_fasta(self.fasta_fname)
@@ -451,6 +487,9 @@ class FastaMotifSiteProvider:
         ``start`` to ``end + max_motif_length - 1`` (clipped to the record),
         so the result equals ``starts_for_chrom`` filtered to that range.
         """
+        cached = self._cached(chrom, int(start), int(end), self._strands(strands))
+        if cached is not None:
+            return cached
         length = len(self._record(chrom))
         start = max(0, int(start))
         end = min(int(end), length)
@@ -468,10 +507,7 @@ class FastaMotifSiteProvider:
         return spec_starts
 
     def _locate(self, sequence, strands):
-        if strands is None:
-            strands = STRANDS if self.both_strands else ("+",)
-        elif not self.both_strands:
-            strands = tuple(s for s in strands if s == "+")
+        strands = self._strands(strands)
         encoded = _encode_for(sequence, self.match_backend)
         del sequence  # free the str copy; only the encoded bytes are scanned
         return [
@@ -494,6 +530,9 @@ class FastaMotifSiteProvider:
         that isn't searched, or any minus strand when ``both_strands`` is
         false, gets an empty array.
         """
+        cached = self._cached(chrom, 0, 1 << 62, self._strands(strands))
+        if cached is not None:
+            return cached
         return self._locate(self.sequence(chrom), strands)
 
     def beds_from_starts(self, chrom, spec_starts):
