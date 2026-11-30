@@ -62,13 +62,31 @@ def parse_non_negative_int(value):
     return parsed
 
 
-def resolve_chrom_workers(chrom_workers, chrom_count):
-    """Resolve ``auto`` chromosome workers to a bounded integer."""
+def resolve_chrom_workers(chrom_workers, task_count):
+    """Resolve ``auto`` chromosome workers to a bounded integer.
+
+    ``task_count`` is the number of tasks the workers share: chromosome
+    chunks when chromosomes are split (see :func:`chunk_count`), else
+    chromosomes. No more workers than tasks are started.
+    """
     if chrom_workers != "auto":
         if chrom_workers < 1:
             raise ValueError("chrom_workers must be >= 1")
-        return min(chrom_workers, chrom_count)
-    return max(1, min(chrom_count, thread_budget(), 4))
+        return max(1, min(chrom_workers, task_count))
+    return max(1, min(task_count, thread_budget(), 4))
+
+
+def chunk_count(lengths, chunk_size):
+    """Upper bound on the tasks for chromosomes of ``lengths`` split at ``chunk_size``.
+
+    Both pipelines split a chromosome into at most ``ceil(length /
+    chunk_size)`` chunks (:func:`plan_chunks` may drop a cut). A length of
+    ``None`` counts as one task, as does every chromosome when
+    ``chunk_size`` is 0 or ``None``.
+    """
+    if not chunk_size:
+        return len(lengths)
+    return sum(1 if not length else max(1, -(-int(length) // chunk_size)) for length in lengths)
 
 
 def thread_budget():
@@ -850,8 +868,6 @@ def correct_bigwigs(
     motif_beds = _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider)
     chrom_sizes = [(chrom, int(size)) for chrom, size in chrom_sizes]
     chroms = [chrom for chrom, _ in chrom_sizes]
-    chrom_workers = resolve_chrom_workers(chrom_workers, len(chroms))
-    parallel = chrom_workers > 1
     if write_jobs is None:
         write_jobs = thread_budget()
     index = (
@@ -873,7 +889,7 @@ def correct_bigwigs(
         _prepare_site_cache(prepare, chroms, verbose)
 
     regions = []
-    task_args = {}
+    region_args = {}
     last_region = {}
     for chrom in chroms:
         length = lengths[chrom]
@@ -895,23 +911,32 @@ def correct_bigwigs(
             if anchors is not None and end is not None:
                 anchors = _slice_anchors(chrom_anchors, start, end)
             regions.append(region)
-            task_args[region] = (
-                in_bw_fnames,
-                anchors,
-                motif_site_provider,
-                source,
-                target,
-                threshold,
-                parallel,
-                numba_threads,
-                keep_sites,
-                resample,
-                pass_thresholds,
-                min_reads,
-                pass_min_reads,
-            )
+            region_args[region] = (anchors, keep_sites)
         last_region[chrom] = regions[-1]
         del chrom_anchors
+
+    # Workers share chunks, not chromosomes: one long chromosome still fans out.
+    chrom_workers = resolve_chrom_workers(chrom_workers, len(regions))
+    parallel = chrom_workers > 1
+    task_args = {
+        region: (
+            in_bw_fnames,
+            anchors,
+            motif_site_provider,
+            source,
+            target,
+            threshold,
+            parallel,
+            numba_threads,
+            keep_sites,
+            resample,
+            pass_thresholds,
+            min_reads,
+            pass_min_reads,
+        )
+        for region, (anchors, keep_sites) in region_args.items()
+    }
+    del region_args
 
     if verbose and len(regions) > len(chroms):
         print(f"Split {len(chroms)} chromosomes into {len(regions)} chunks.")
@@ -1288,7 +1313,9 @@ def run_correction():
             "input bigWigs, and FASTA when provided"
         )
     chroms = [chrom for chrom, _ in chrom_sizes]
-    chrom_workers = resolve_chrom_workers(args.chrom_workers, len(chroms))
+    chrom_workers = resolve_chrom_workers(
+        args.chrom_workers, chunk_count([size for _, size in chrom_sizes], args.chunk_size)
+    )
     numba_threads = resolve_numba_threads(args.numba_threads, chrom_workers)
     if chrom_workers == 1 or args.worker_backend == "thread":
         from numba import set_num_threads

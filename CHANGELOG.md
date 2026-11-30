@@ -61,6 +61,11 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ### Fixed
 
+- `-w`/`--chrom-workers` (and `auto`) was capped at the number of
+  chromosomes, not chunks, so a run over one chromosome used no workers
+  even when `--chunk-size` split it (chr1 alone: 25 chunks, run serially).
+  Workers are now capped at the number of chunks, in `kackle`,
+  `kackle-metaplot` and `correct_bigwigs`.
 - `--adapter` tiers with a mismatch limit (such as the default `4/0:7`)
   missed sites whose exact prefix was followed by a mismatch and more
   matching bases: TGGA·T… counted as a 6-base match with one mismatch, failed

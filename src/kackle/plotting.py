@@ -700,7 +700,7 @@ def parse_metaplot_args():
 
 def run_metaplot():
     """Run the before/after metaplot workflow."""
-    from kackle.correction import resolve_chrom_workers
+    from kackle.correction import chunk_count, resolve_chrom_workers
 
     args = parse_metaplot_args()
     bigwigs = _bigwig_pairs(
@@ -726,13 +726,18 @@ def run_metaplot():
             args.motif or list(DEFAULT_MOTIFS),
             match_backend=args.motif_match_backend,
         )
+    track_sizes = [bigwig_chrom_sizes(p) for pair in bigwigs.values() for p in pair]
+    lengths = [max(sizes.get(chrom, 0) for sizes in track_sizes) for chrom in chroms]
     profiles = metaplot_profiles(
         bigwigs,
         chroms,
         args.flank,
         sites=sites,
         provider=provider,
-        chrom_workers=resolve_chrom_workers(args.chrom_workers, max(1, len(chroms))),
+        chrom_workers=resolve_chrom_workers(
+            args.chrom_workers,
+            chunk_count(lengths, args.chunk_size),
+        ),
         worker_backend=args.worker_backend,
         chunk_size=args.chunk_size,
     )
