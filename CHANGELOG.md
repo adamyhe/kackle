@@ -21,6 +21,17 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   they stay in the look-alike window, so the artifact base is the base before
   the UMI, but are not compared and don't count toward match lengths. Before,
   `N` matched every base and nearly every position became a candidate.
+- `--site-cache DIR` (default `$KACKLE_SITE_CACHE`; `site_cache_dir=` in
+  `FastaMotifSiteProvider` and `AdapterSiteProvider`): located sites are
+  stored once per genome and site settings and read back in later runs. On
+  hg38 (4 PRO-seq samples at once, `-w 4`) a sample took 28.5 s instead of
+  36.4 s and 109 CPU-s instead of 140; location in the workers fell from 33 to
+  3 CPU-s (53 to 11 in `--adapter` mode). Entries are keyed by a hash of
+  the FASTA's contents, so copies of a FASTA share one; adapter entries hold
+  match lengths, not tiers, so `--adapter-tiers` and thresholds can change.
+  Sites read back from the cache were identical to located ones on every
+  hg38 main chromosome (motif, adapter and UMI-adapter mode). An entry is
+  about 0.9 GB (motifs) or 1 GB (adapter) for hg38.
 
 ### Changed
 

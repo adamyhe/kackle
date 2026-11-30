@@ -56,6 +56,21 @@ To save the generated motif sites while using FASTA mode, add
 `--out-bed6-prefix PREFIX`. This writes one BED6 file per motif pass, such as
 `PREFIX.1.TGG.m0.bed6` and `PREFIX.2.TGGAA.m1.bed6`.
 
+When correcting many samples of one genome, add `--site-cache DIR` (or set
+`KACKLE_SITE_CACHE=DIR`) so sites are located once and read back in later
+runs. On hg38 that cut wall and CPU time per sample by about a fifth (4
+PRO-seq samples at once at `-w 4`: 36.4 s to 28.5 s). The first run locates
+and stores every chromosome, which took about 10 s on 16 threads; later runs
+read only their chunks' sites. Entries are keyed by a hash of the FASTA's contents (computed once per FASTA file, about 1 s
+for hg38) and by the motif or adapter settings, so one directory can serve
+several genomes and settings, and a copy of the FASTA (e.g. on node-local
+scratch) uses the same entry. `--adapter-tiers` and the thresholds are
+applied after loading, so changing them doesn't need new entries.
+Concurrent runs, such as a Slurm array, can share a directory: each
+chromosome is written under a temporary name and renamed into place. An
+hg38 entry (main chromosomes) takes about 0.9 GB for the default motifs and
+1 GB in adapter mode. Nothing removes old entries; delete the directory to clear it.
+
 By default, kackle uses `--chrom-workers auto` to process multiple chromosomes
 concurrently. Auto mode uses up to four chromosome workers, honors
 `NUMBA_NUM_THREADS` as the total thread budget, and divides numba threads across

@@ -5,6 +5,7 @@ import contextlib
 import multiprocessing
 import os
 import re
+import sys
 import textwrap
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
@@ -131,6 +132,7 @@ def _isolated_provider(motif_site_provider, isolate_fasta):
             motif_site_provider.motif_specs,
             both_strands=motif_site_provider.both_strands,
             match_backend=motif_site_provider.match_backend,
+            site_cache_dir=motif_site_provider.site_cache_dir,
         )
     return motif_site_provider
 
@@ -231,6 +233,18 @@ def _append_motif_sites_for_chrom(motif_site_provider, chrom, sites):
     if sites is None or not isinstance(motif_site_provider, FastaMotifSiteProvider):
         return
     motif_site_provider.write_bed6(chrom, sites)
+
+
+def _prepare_site_cache(prepare, chroms, verbose):
+    """Fill the provider's site cache for ``chroms``, with every numba thread."""
+    from numba import get_num_threads, set_num_threads
+
+    before = get_num_threads()
+    set_num_threads(thread_budget())
+    try:
+        prepare(chroms, verbose=verbose)
+    finally:
+        set_num_threads(before)
 
 
 def _set_numba_threads(numba_threads):
@@ -854,6 +868,9 @@ def correct_bigwigs(
         raise ValueError("resample must be 'base' or 'window'")
     pass_thresholds = getattr(motif_site_provider, "pass_thresholds", None)
     pass_min_reads = getattr(motif_site_provider, "pass_min_reads", None)
+    prepare = getattr(motif_site_provider, "prepare_site_cache", None)
+    if prepare is not None:
+        _prepare_site_cache(prepare, chroms, verbose)
 
     regions = []
     task_args = {}
@@ -1192,6 +1209,17 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--site-cache",
+        metavar="DIR",
+        default=os.environ.get("KACKLE_SITE_CACHE") or None,
+        help=(
+            "FASTA mode: directory of located sites to reuse across runs (default "
+            "$KACKLE_SITE_CACHE). Sites missing from it are located once and "
+            "stored; entries are keyed by the FASTA's contents and the motif or "
+            "adapter settings, so one directory serves any number of genomes."
+        ),
+    )
+    parser.add_argument(
         "--chunk-size",
         metavar="BP",
         type=parse_non_negative_int,
@@ -1232,6 +1260,12 @@ def parse_args():
         parser.error("--only-positive-strand can only be used with --fasta")
     if args.bed6 and args.out_bed6_prefix:
         parser.error("--out-bed6-prefix can only be used with --fasta")
+    if args.bed6 and args.site_cache and any(
+        a == "--site-cache" or a.startswith("--site-cache=") for a in sys.argv[1:]
+    ):
+        parser.error("--site-cache can only be used with --fasta")
+    if args.bed6:
+        args.site_cache = None  # e.g. from $KACKLE_SITE_CACHE
     return args
 
 
@@ -1277,6 +1311,7 @@ def run_correction():
             threshold=args.threshold,
             base_min_reads=args.adapter_base_min_reads,
             both_strands=not args.only_positive_strand,
+            site_cache_dir=args.site_cache,
         )
     elif args.fasta:
         motif_specs = args.motif or DEFAULT_MOTIFS
@@ -1291,6 +1326,7 @@ def run_correction():
             both_strands=not args.only_positive_strand,
             match_backend=args.motif_match_backend,
             bed6_fnames=bed6_fnames,
+            site_cache_dir=args.site_cache,
         )
 
     correct_bigwigs(
