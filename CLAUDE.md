@@ -173,9 +173,10 @@ For each strand (of each chunk):
      read the input, so the result doesn't depend on site order. Every read stays within `source`
      of an anchor, so the chunk cut rule still makes chunked output exact.
    - Output is converted to a sparse `(chrom, start, end, value)` DataFrame, dropping zero rows.
-3. Each finished chromosome's sparse `(positions, values)` arrays (int32, nonzero bases only) are
-   written to both output bigWigs as soon as every earlier chromosome in `chrom_sizes` order is done
-   (`_run_chromosomes` buffers out-of-order results). No genome-wide table is built.
+3. Each finished chunk's sparse `(positions, values)` arrays (int32 positions, nonzero bases only)
+   are written to both output bigWigs as soon as every earlier chunk in `chrom_sizes` order is done
+   (`_run_chromosomes` buffers out-of-order results; the figwig writer takes a chromosome over
+   many calls). Chunks are not concatenated per chromosome, and no genome-wide table is built.
    `kmer_resample()` instead collects one strand into a DataFrame.
 
 Pipeline tests that swap `cli.correct_kmers` for deterministic stand-ins pin `resample="window"`

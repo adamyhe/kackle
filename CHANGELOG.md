@@ -59,6 +59,14 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   instead of reopening the index for every chunk. Motifs longer than 127
   bases are no longer supported by the numba matcher.
 
+- **Less memory for deep data**: `kackle` writes each chunk to the output
+  bigWigs as soon as it and every chunk before it are done, instead of holding
+  a chromosome's chunks and concatenating them, and passes float32 values
+  to the writer without widening them to float64. Output is unchanged. With
+  `-w 16` on hg38, the parent's peak memory fell from 0.74 to 0.62 GB on a
+  PRO-seq sample, 1.13 to 0.84 GB on 6 samples summed, and 7.15 to 3.16 GB
+  on synthetic signal covering 30% of bases, with the same run time.
+
 ### Fixed
 
 - `-w`/`--chrom-workers` (and `auto`) was capped at the number of

@@ -948,14 +948,16 @@ def correct_bigwigs(
             )
             for strand in strands
         }
-        buffered = {strand: [] for strand in strands}
         buffered_sites = []
 
         def write(result):
+            # Regions arrive in file order, and the writers take a chromosome
+            # over many calls, so each chunk is written as it arrives rather
+            # than held until its chromosome is complete.
             region, corrected, sites = result
             chrom = region[0]
             for strand in strands:
-                buffered[strand].append(corrected[strand])
+                write_chrom_intervals(writers[strand], chrom, *corrected[strand])
             buffered_sites.append(sites)
             if region != last_region[chrom]:
                 return
@@ -964,12 +966,6 @@ def correct_bigwigs(
             )
             _append_motif_sites_for_chrom(motif_site_provider, chrom, chrom_sites)
             buffered_sites.clear()
-            for strand in strands:
-                parts = buffered[strand]
-                positions = np.concatenate([p for p, _ in parts])
-                values = np.concatenate([v for _, v in parts])
-                parts.clear()
-                write_chrom_intervals(writers[strand], chrom, positions, values)
 
         _run_chromosomes(
             _correct_region_both_strands,
