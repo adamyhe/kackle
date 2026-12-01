@@ -209,6 +209,38 @@ def test_chunked_correction_matches_whole_chromosomes(
             assert open(a).read()
 
 
+def test_chunks_are_written_as_they_arrive(tmp_path, monkeypatch):
+    # The parent writes each chunk on its own, in file order, instead of
+    # concatenating a chromosome's chunks first; the files stay byte-identical
+    # to whole-chromosome writes (checked above).
+    chrom_sizes = [("chr1", 20_000), ("chr2", 3_000)]
+    fasta = random_genome(tmp_path, chrom_sizes)
+    inputs = spiky_bigwigs(tmp_path, chrom_sizes, fasta)
+    monkeypatch.setattr(cli, "correct_kmers", deterministic_correct_kmers)
+    calls = []
+    real_write = cli.write_chrom_intervals
+
+    def recording_write(writer, chrom, starts, values, ends=None):
+        calls.append((writer, chrom, int(starts[0]), int(starts[-1])) if len(starts) else None)
+        real_write(writer, chrom, starts, values, ends)
+
+    monkeypatch.setattr(cli, "write_chrom_intervals", recording_write)
+    out = {strand: tmp_path / f"out{strand}.bw" for strand in ("+", "-")}
+    cli.correct_bigwigs(
+        inputs, out, chrom_sizes, motif_site_provider=FastaMotifSiteProvider(fasta, SPECS),
+        threshold=5, chrom_workers=3, worker_backend="thread", chunk_size=1_500, verbose=False,
+    )
+    calls = [c for c in calls if c is not None]
+    rank = {chrom: i for i, (chrom, _) in enumerate(chrom_sizes)}
+    writers = {id(c[0]) for c in calls}
+    assert len(writers) == 2
+    for writer in writers:
+        mine = [(rank[chrom], lo, hi) for w, chrom, lo, hi in calls if id(w) == writer]
+        assert sum(r == 0 for r, _, _ in mine) >= 10  # chr1 went out chunk by chunk
+        for (r0, _, hi0), (r1, lo1, _) in zip(mine, mine[1:]):
+            assert r0 < r1 or (r0 == r1 and hi0 < lo1)
+
+
 def test_chunk_plans_actually_split(tmp_path):
     chrom_sizes = [("chr1", 20_000)]
     fasta = random_genome(tmp_path, chrom_sizes)
