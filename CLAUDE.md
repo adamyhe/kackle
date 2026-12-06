@@ -161,7 +161,8 @@ For each strand (of each chunk):
      3. **Resample** each cluster once (prange over clusters): redraw
         `[first - target, last + target)` with a Dirichlet-multinomial whose total is the sum of
         the `source - target` flank bases just outside the span, scaled by
-        `span_width / (2 * target)`. An isolated site is a cluster of one (scale factor 1).
+        `span_width / flank_width` (`flank_width = 2 * (source - target)`), so the span keeps the
+        flanks' per-base level. An isolated site is a cluster of one.
         Clusters are disjoint, so there are no write races and no spike leaks between neighbors.
      Only target spans are modified. Don't reintroduce per-site write-back of overlapping
      windows (v0.1.0 wrote full source windows and v0.2.0 wrote overlapping target windows, and

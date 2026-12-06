@@ -79,18 +79,6 @@ in: 1.26–1.63), and dropping the short 1-mismatch class as candidates
 Motif passes (`-k`/`-b`) still flag single reads; `--min-reads N` (default
 1) is there if a minimum is wanted.
 
-### `--resample window`: resampled total isn't density-preserving when `source != 2 * target`
-
-Each flagged span is redrawn with a total equal to its flank sum, scaled by
-`span_width / (2 * target)`. Isolated sites have `2 * (source - target)` flank
-bases and `2 * target` target bases, so the per-base level is only preserved
-when `source = 2 * target`, as with the defaults (10 and 5). With `-s 20 -t 5`,
-for example, a corrected window gets three times the local density. Base
-mode, the default since 0.3.0, doesn't use `target`, so this only matters for
-`--resample window`. Scaling by `span_width / flank_width` instead would fix
-it, but would change window-mode output for every non-default
-`source`/`target` setting.
-
 ## Experimental: `--adapter` mode
 
 The artifact is primer mispriming on 3' adapter look-alikes inside real

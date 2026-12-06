@@ -59,6 +59,13 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   instead of reopening the index for every chunk. Motifs longer than 127
   bases are no longer supported by the numba matcher.
 
+- **`--resample window` keeps the local level for any `-s`/`-t`.** A
+  flagged span's total was its flank sum scaled by `span_width / (2 *
+  target)`, which keeps the flanks' per-base level only when `source = 2 *
+  target`; with `-s 20 -t 5` a corrected window got three times the local
+  level. It is now scaled by `span_width / (2 * (source - target))`. Output
+  is unchanged at the defaults (10 and 5) and in base mode, the default.
+
 - **Less memory for deep data**: `kackle` writes each chunk to the output
   bigWigs as soon as it and every chunk before it are done, instead of holding
   a chromosome's chunks and concatenating them, and passes float32 values

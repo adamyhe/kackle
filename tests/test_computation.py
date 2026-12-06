@@ -122,6 +122,11 @@ def _flank_sum(signal, first, last, source, target):
     )
 
 
+def _scaled_total(flank, width, source, target):
+    flank_width = 2 * (source - target)
+    return (flank * width + flank_width // 2) // flank_width if flank_width > 0 else 0
+
+
 def _spiked_signal(length, anchors, background=2, spike=500):
     signal = np.full(length, background, dtype=np.int32)
     signal[np.asarray(anchors) - 1] = spike  # plus-strand artifact position
@@ -151,9 +156,7 @@ def test_correct_kmers_merges_interfering_sites_into_one_span(gap):
 
     span = slice(first - target, last + target)
     width = (last + target) - (first - target)
-    expected = (_flank_sum(signal, first, last, source, target) * width + target) // (
-        2 * target
-    )
+    expected = _scaled_total(_flank_sum(signal, first, last, source, target), width, source, target)
     # Neither spike leaks into the redrawn total, and nothing outside the span moves.
     assert corrected[span].sum() == expected
     outside = np.ones(signal.shape[0], dtype=bool)
@@ -207,9 +210,29 @@ def test_correct_kmers_conserves_cluster_totals_under_parallel_dense_overlaps():
         first, last = int(cluster[0]), int(cluster[-1])
         width = (last + target) - (first - target)
         flank = _flank_sum(signal, first, last, source, target)
-        assert corrected[first - target : last + target].sum() == (
-            (flank * width + target) // (2 * target)
+        assert corrected[first - target : last + target].sum() == _scaled_total(
+            flank, width, source, target
         )
+
+
+@pytest.mark.parametrize("source,target", [(10, 5), (20, 5), (8, 6), (12, 3)])
+def test_correct_kmers_span_keeps_the_flank_level(source, target):
+    # A flat background of 3 must stay at 3 per base in the redrawn span, for
+    # any source/target; before, the total was scaled by width / (2 * target),
+    # so -s 20 -t 5 gave three times the local level.
+    signal = np.full(300, 3, dtype=np.int32)
+    signal[99] = 500
+    corrected = correct_kmers(signal, np.array([100], dtype=np.int32), source, target, 10, "+")
+    assert corrected[100 - target : 100 + target].sum() == 3 * 2 * target
+    assert np.array_equal(corrected[: 100 - target], signal[: 100 - target])
+    assert np.array_equal(corrected[100 + target :], signal[100 + target :])
+
+
+def test_correct_kmers_without_flank_bases_zeroes_the_span():
+    signal = np.full(300, 3, dtype=np.int32)
+    signal[99] = 500
+    corrected = correct_kmers(signal, np.array([100], dtype=np.int32), 3, 5, 10, "+")
+    assert corrected[95:105].sum() == 0
 
 
 def test_correct_kmers_minus_strand_uses_anchor_as_artifact_position():
