@@ -753,3 +753,19 @@ def test_read_bed6_uses_categories_and_groups_by_observed_chroms(tmp_path):
     assert index["chr2"]["-"][0].tolist() == [23]
     assert index["chr1"]["-"][0].tolist() == [12]
     assert index["chr3"]["+"][0].size == 0
+
+
+@pytest.mark.parametrize("values", [
+    np.array([], dtype=np.int64),
+    np.array([5], dtype=np.int32),
+    np.array([3, 1, 3, 3, 2, 9, 1], dtype=np.int64),
+    np.random.default_rng(1).integers(-50, 50, 10_000),
+])
+def test_sorted_unique_matches_np_unique(values):
+    from kackle.cli_common import sorted_unique
+
+    want, want_counts = np.unique(values, return_counts=True)
+    got, got_counts = sorted_unique(values, return_counts=True)
+    assert got.dtype == want.dtype
+    assert np.array_equal(got, want) and np.array_equal(got_counts, want_counts)
+    assert np.array_equal(sorted_unique(values), want)

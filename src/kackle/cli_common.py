@@ -51,6 +51,24 @@ def read_bed6(bed6_fname):
     )
 
 
+def sorted_unique(values, return_counts=False):
+    """``np.unique`` (sorted), by sorting.
+
+    NumPy 2.4's ``np.unique`` hashes first and was about 40 times slower on
+    the tens of millions of anchors a chromosome can have.
+    """
+    values = np.sort(np.asarray(values))
+    first = np.empty(values.shape[0], dtype=bool)
+    if values.shape[0]:
+        first[0] = True
+        np.not_equal(values[1:], values[:-1], out=first[1:])
+    unique = values[first]
+    if not return_counts:
+        return unique
+    starts = np.flatnonzero(first)
+    return unique, np.diff(np.append(starts, values.shape[0]))
+
+
 def read_chrom_sizes(chrom_sizes_fname):
     """Read a two-column chromosome sizes file."""
     chrom_sizes = pd.read_csv(

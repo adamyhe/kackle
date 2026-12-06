@@ -28,6 +28,7 @@ from kackle.cli_common import (
     intersect_ordered,
     read_bed6,
     read_chrom_sizes,
+    sorted_unique,
 )
 from kackle.computation import (
     correct_adapter_sites,
@@ -597,7 +598,7 @@ def _fasta_anchors_near(provider, chrom):
         for spec, starts in zip(provider.motif_specs, spec_starts):
             parts.append(starts["+"])
             parts.append(starts["-"] + len(spec.motif))
-        anchors = np.unique(np.concatenate(parts))
+        anchors = sorted_unique(np.concatenate(parts))
         return anchors[(anchors >= lo) & (anchors < hi)]
 
     return anchors_near
@@ -605,7 +606,7 @@ def _fasta_anchors_near(provider, chrom):
 
 def _sorted_anchors_near(strand_anchors):
     """``anchors_near`` for :func:`plan_chunks` from in-memory per-pass anchor arrays."""
-    anchors = np.unique(
+    anchors = sorted_unique(
         np.concatenate(
             [np.empty(0, dtype=np.int64)]
             + [a.astype(np.int64) for arrays in strand_anchors.values() for a in arrays]

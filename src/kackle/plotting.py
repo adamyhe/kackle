@@ -17,6 +17,7 @@ from kackle.cli_common import (
     intersect_ordered,
     read_bed6,
     read_chrom_sizes,
+    sorted_unique,
 )
 from kackle.motifs import FastaMotifSiteProvider
 from kackle.motifs import fasta_chrom_names
@@ -148,7 +149,7 @@ def _site_count_vector(centers, length, flank):
     chromosomes.
     """
     keep = centers[(centers >= -flank) & (centers < length + flank)] + flank
-    positions, multiplicity = np.unique(keep, return_counts=True)
+    positions, multiplicity = sorted_unique(keep, return_counts=True)
     top = int(multiplicity.max()) if multiplicity.size else 0
     dtype = np.uint8 if top <= 0xFF else np.uint16 if top <= 0xFFFF else np.uint32
     site_count = np.zeros(length + 2 * flank, dtype=dtype)
