@@ -92,6 +92,18 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   `-w 16`) `kackle -b` took 42 s instead of 115 s, and the parent's peak
   fell from 7.3 to 3.7 GB; `kackle-metaplot -b` took 44 s instead of 59 s
   (8.5 to 5.6 GB). Most of what's left is parsing the text (about 24 s).
+- **BED6 files are parsed in parallel, straight into anchors**
+  (`kackle.bed6.read_bed6_anchors`), instead of into a six-column pandas
+  table that was then grouped. Only the anchor of each site is kept, in file
+  order, so the anchors (and outputs) are unchanged. On hg38 (PROseq_2, the
+  107M-row TGG BED6, `-w 16`) `kackle -b` took 20–25 s instead of 38–41 s
+  with the parent's peak at 1.3 GB instead of 3.7 GB (44 s instead of 62 s at
+  `-w 1`), and `kackle-metaplot -b` took 22–29 s instead of 40–59 s with
+  the parent at 1.6–1.8 GB instead of 4.5–4.8 GB. The parse alone takes
+  about 2.5 s instead of 25 s. `.gz`, `.bz2` and `.xz` files are read on the
+  fly, lines may have more than six columns, and a malformed line is named
+  with its byte offset. Library callers passing `motif_beds` tables are
+  unaffected.
 - **Workers convert reads to counts in place** (`float_to_counts`): the
   float32 read buffer becomes the int32 counts, instead of a second array
   from `astype`. A default hg38 run at `-w 16` took 15.6–16.2 s instead of
