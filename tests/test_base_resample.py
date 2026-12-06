@@ -47,7 +47,7 @@ def test_background_leaves_out_other_flagged_artifact_bases():
     starts = np.array([50, 52], dtype=np.int32)
     signal[[49, 51]] = 500
     draws = np.array(
-        [correct_artifact_bases(signal, starts, 10, 10, "+")[[49, 51]] for _ in range(2000)]
+        [correct_artifact_bases(signal, starts, 10, 10, "+", 1, k)[[49, 51]] for k in range(2000)]
     )
     assert abs(draws.mean() - 1.0) < 0.1
 

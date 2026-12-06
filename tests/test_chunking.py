@@ -30,7 +30,7 @@ def window_resampling(monkeypatch):
 SPECS = ["TGG:0", "TGGAA:1"]
 
 
-def deterministic_correct_kmers(values, starts, source, target, threshold, strand, min_reads=1):
+def deterministic_correct_kmers(values, starts, source, target, threshold, strand, min_reads=1, key=0, origin=0):
     """``correct_kmers`` with the real screen and clustering, minus the randomness.
 
     Each cluster's span gets its flank level times its width, spread evenly

@@ -2,9 +2,11 @@
 
 import argparse
 import contextlib
+import hashlib
 import multiprocessing
 import os
 import re
+import secrets
 import sys
 import textwrap
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -272,6 +274,27 @@ def _set_numba_threads(numba_threads):
         set_num_threads(numba_threads)
 
 
+def resolve_seed(seed):
+    """``seed`` as an int; ``None`` draws a fresh one."""
+    if seed is None:
+        return secrets.randbits(63)
+    if isinstance(seed, bool) or int(seed) != seed or seed < 0:
+        raise ValueError("seed must be an integer >= 0")
+    return int(seed)
+
+
+def draw_key(seed, chrom, strand, pass_index):
+    """The key of one pass's random draws on one strand of a chromosome.
+
+    The kernels draw from ``(key, absolute position)``, so with the same seed
+    the output doesn't depend on chunking, workers or backend.
+    """
+    digest = hashlib.blake2b(
+        f"kackle\0{seed}\0{chrom}\0{strand}\0{pass_index}".encode(), digest_size=8
+    ).digest()
+    return np.uint64(int.from_bytes(digest, "little"))
+
+
 def _correct_strand_signal(
     bw_fname,
     chrom,
@@ -287,10 +310,12 @@ def _correct_strand_signal(
     pass_thresholds=None,
     min_reads=1,
     pass_min_reads=None,
+    seed=0,
 ):
     """Read, correct and sparsify one strand of a chromosome or of ``[start, end)``.
 
-    Anchors are relative to ``start``. Returns ``(positions, values)``: the
+    Anchors are relative to ``start``. Random draws are keyed by ``seed``,
+    ``chrom``, ``strand``, the pass and the absolute position. Returns ``(positions, values)``: the
     int32 positions (relative to ``start``) of the corrected signal's nonzero
     bases and their (integer) values. The dense arrays are freed before
     returning.
@@ -314,19 +339,21 @@ def _correct_strand_signal(
         ])
         if starts.shape[0]:
             values = correct_adapter_sites(
-                values, starts, thresholds, source, strand, site_min
+                values, starts, thresholds, source, strand, site_min,
+                draw_key(seed, chrom, strand, 0), start,
             )
         anchor_arrays = []
-    for starts in anchor_arrays:
+    for pass_index, starts in enumerate(anchor_arrays):
         if starts.shape[0] == 0:
             continue
+        key = draw_key(seed, chrom, strand, pass_index)
         if resample == "base":
             values = correct_artifact_bases(
-                values, starts, source, threshold, strand, min_reads
+                values, starts, source, threshold, strand, min_reads, key, start
             )
         else:
             values = correct_kmers(
-                values, starts, source, target, threshold, strand, min_reads
+                values, starts, source, target, threshold, strand, min_reads, key, start
             )
     positions = np.flatnonzero(values > 0).astype(np.int32)
     return positions, values[positions]
@@ -359,6 +386,7 @@ def _correct_chromosome(
     keep_sites=False,
     resample="base",
     min_reads=1,
+    seed=0,
 ):
     """Correct one strand of one chromosome.
 
@@ -387,6 +415,7 @@ def _correct_chromosome(
         numba_threads if numba_threads is not None else 1,
         resample=resample,
         min_reads=min_reads,
+        seed=seed,
     )
     return chrom, positions, values, chrom_sites
 
@@ -439,6 +468,7 @@ def _correct_region_both_strands(
     pass_thresholds=None,
     min_reads=1,
     pass_min_reads=None,
+    seed=0,
 ):
     """Correct both strands of one chromosome region, one strand at a time.
 
@@ -491,6 +521,7 @@ def _correct_region_both_strands(
             pass_thresholds=pass_thresholds,
             min_reads=min_reads,
             pass_min_reads=pass_min_reads,
+            seed=seed,
         )
         if start:
             positions += start
@@ -672,6 +703,7 @@ def kmer_resample(
     verbose=True,
     resample="base",
     min_reads=1,
+    seed=None,
 ):
     """Correct one strand-specific bigWig and return nonzero output intervals.
 
@@ -714,6 +746,9 @@ def kmer_resample(
         As in :func:`correct_bigwigs`.
     min_reads : int
         As in :func:`correct_bigwigs`.
+    seed : int, optional
+        As in :func:`correct_bigwigs`; with the same seed the strand matches
+        that strand of ``correct_bigwigs``'s output.
 
     Returns
     -------
@@ -728,6 +763,9 @@ def kmer_resample(
     if resample not in {"base", "window"}:
         raise ValueError("resample must be 'base' or 'window'")
     _check_min_reads(min_reads)
+    seed = resolve_seed(seed)
+    if verbose:
+        print(f"Seed {seed}.")
     if getattr(motif_site_provider, "pass_thresholds", None) is not None:
         raise ValueError("adapter site providers are only supported by correct_bigwigs")
     motif_beds = _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider)
@@ -752,6 +790,7 @@ def kmer_resample(
             _needs_bed6_sites(motif_site_provider, chrom),
             resample,
             min_reads,
+            seed,
         )
         for chrom in chroms
     }
@@ -816,6 +855,7 @@ def correct_bigwigs(
     verbose=True,
     resample="base",
     min_reads=1,
+    seed=None,
 ):
     """Correct both strands in one pass and stream them to bigWigs.
 
@@ -859,10 +899,17 @@ def correct_bigwigs(
     chunk_size : int, optional
         Target chunk length in bases. ``0`` or ``None`` corrects whole
         chromosomes.
+    seed : int, optional
+        Seed for the random draws. The same seed gives the same output
+        whatever the chunking, workers or backend. ``None`` draws a fresh seed
+        (printed when ``verbose``).
     """
     if worker_backend not in {"thread", "process"}:
         raise ValueError("worker_backend must be 'thread' or 'process'")
     _check_min_reads(min_reads)
+    seed = resolve_seed(seed)
+    if verbose:
+        print(f"Seed {seed}.")
     strands = ("+", "-")
     in_bw_fnames = {strand: in_bw_fnames[strand] for strand in strands}
     motif_beds = _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider)
@@ -933,6 +980,7 @@ def correct_bigwigs(
             pass_thresholds,
             min_reads,
             pass_min_reads,
+            seed,
         )
         for region, (anchors, keep_sites) in region_args.items()
     }
@@ -977,6 +1025,13 @@ def correct_bigwigs(
             "Correcting kmers on both strands",
             write,
         )
+
+
+def _seed_arg(value):
+    try:
+        return resolve_seed(int(value))
+    except ValueError:
+        raise argparse.ArgumentTypeError("must be an integer >= 0") from None
 
 
 def parse_args():
@@ -1198,6 +1253,18 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--seed",
+        metavar="INT",
+        type=_seed_arg,
+        default=None,
+        help=(
+            "Seed for the random draws that replace artifact signal. The same "
+            "seed and inputs give the same output, whatever -w, --chunk-size "
+            "or --worker-backend. Without it each run draws a fresh seed, "
+            "which -v prints."
+        ),
+    )
+    parser.add_argument(
         "--resample",
         choices=("base", "window"),
         default="base",
@@ -1369,4 +1436,5 @@ def run_correction():
         verbose=args.verbose,
         resample=args.resample,
         min_reads=args.min_reads,
+        seed=args.seed,
     )

@@ -5,8 +5,139 @@ objects, and file I/O. They operate only on NumPy arrays prepared by the CLI and
 backend layers.
 """
 
+import math
+
 import numpy as np
 from numba import njit, prange
+from numba.core import config as numba_config
+
+# Random draws in the correction kernels are keyed: each is a function of a
+# key (derived from the seed, chromosome, strand and pass; see
+# ``kackle.correction.draw_key``), an absolute chromosome position and a
+# counter, so the output doesn't depend on threads, chunks or workers.
+_GOLDEN = np.uint64(0x9E3779B97F4A7C15)
+_MIX1 = np.uint64(0xBF58476D1CE4E5B9)
+_MIX2 = np.uint64(0x94D049BB133111EB)
+
+
+if numba_config.DISABLE_JIT:
+    # NumPy scalars warn when uint64 arithmetic wraps; numba's don't. Wrap
+    # explicitly so that un-jitted runs (scripts/compare_versions exact mode)
+    # give the same draws without warnings.
+    def _mul64(a, b):
+        return np.uint64((int(a) * int(b)) & 0xFFFFFFFFFFFFFFFF)
+
+    def _add64(a, b):
+        return np.uint64((int(a) + int(b)) & 0xFFFFFFFFFFFFFFFF)
+
+else:
+
+    @njit(cache=True, inline="always")
+    def _mul64(a, b):
+        return a * b
+
+    @njit(cache=True, inline="always")
+    def _add64(a, b):
+        return a + b
+
+
+@njit(cache=True, inline="always")
+def _mix64(z):
+    """The splitmix64 finalizer."""
+    z = _mul64(z ^ (z >> np.uint64(30)), _MIX1)
+    z = _mul64(z ^ (z >> np.uint64(27)), _MIX2)
+    return z ^ (z >> np.uint64(31))
+
+
+@njit(cache=True, inline="always")
+def keyed_uniform(key, position, counter):
+    """A uniform draw in (0, 1) that depends only on its arguments.
+
+    ``(key, position)`` picks a splitmix64 stream and ``counter`` the draw in it.
+    """
+    state = _mix64(np.uint64(key) ^ _mix64(_mul64(np.uint64(position), _GOLDEN)))
+    z = _mix64(_add64(state, _mul64(np.uint64(counter + 1), _GOLDEN)))
+    return (np.float64(z >> np.uint64(11)) + 0.5) * (1.0 / 9007199254740992.0)
+
+
+@njit(cache=True)
+def keyed_poisson(mean, key, position):
+    """A Poisson draw with mean ``mean`` from the stream at ``(key, position)``.
+
+    Inversion below a mean of 10 (one uniform), and above it the transformed
+    rejection (PTRS, Hörmann 1993) that NumPy's legacy generator uses.
+    """
+    if not mean > 0.0:
+        return np.int64(0)
+    if mean < 10.0:
+        u = keyed_uniform(key, position, 0)
+        p = math.exp(-mean)
+        s = p
+        k = 0
+        while u > s and k < 1000:
+            k += 1
+            p *= mean / k
+            s += p
+        return np.int64(k)
+    slam = math.sqrt(mean)
+    loglam = math.log(mean)
+    b = 0.931 + 2.53 * slam
+    a = -0.059 + 0.02483 * b
+    invalpha = 1.1239 + 1.1328 / (b - 3.4)
+    vr = 0.9277 - 3.6224 / (b - 2.0)
+    c = 0
+    while True:
+        u = keyed_uniform(key, position, c) - 0.5
+        v = keyed_uniform(key, position, c + 1)
+        c += 2
+        us = 0.5 - abs(u)
+        k = math.floor((2.0 * a / us + b) * u + mean + 0.43)
+        if us >= 0.07 and v <= vr:
+            return np.int64(k)
+        if k < 0 or (us < 0.013 and v > us):
+            continue
+        if (
+            math.log(v) + math.log(invalpha) - math.log(a / (us * us) + b)
+            <= -mean + k * loglam - math.lgamma(k + 1.0)
+        ):
+            return np.int64(k)
+
+
+@njit(cache=True)
+def keyed_composition(total, width, key, position):
+    """``total`` split into ``width`` nonnegative parts, uniformly at random.
+
+    This is the Dirichlet-multinomial with all concentrations 1, which
+    ``correct_kmers`` used to draw as ``multinomial(total, dirichlet(ones))``:
+    stars and bars, with the ``width - 1`` bars placed among ``total + width -
+    1`` slots by Floyd's sampling (one uniform per bar).
+    """
+    out = np.zeros(width, dtype=np.int64)
+    if width <= 0:
+        return out
+    m = width - 1
+    if m == 0:
+        out[0] = total
+        return out
+    n = np.int64(total) + m
+    bars = np.empty(m, dtype=np.int64)
+    for i in range(m):
+        j = n - m + i
+        t = np.int64(keyed_uniform(key, position, i) * (j + 1))
+        if t > j:
+            t = j
+        for q in range(i):
+            if bars[q] == t:
+                t = j
+                break
+        bars[i] = t
+    bars.sort()
+    prev = np.int64(-1)
+    for i in range(m):
+        out[i] = bars[i] - prev - 1
+        prev = bars[i]
+    out[m] = n - 1 - prev
+    return out
 
 
 @njit(cache=True)
@@ -157,6 +288,8 @@ def correct_kmers(
     threshold: np.uint = 10,
     strand: str = "+",
     min_reads: np.int64 = 1,
+    key=0,
+    origin=0,
 ) -> np.array:
     """Correct suspicious kmer-centered signal spikes in a dense vector.
 
@@ -175,6 +308,9 @@ def correct_kmers(
        ``span_width / flank_width``, with ``flank_width = 2 * (source -
        target)``, so the span gets the flanks' per-base level. With
        ``source <= target`` there are no flank bases and the span is zeroed.
+
+    Draws are keyed (``keyed_composition``) by ``key`` and the cluster's first
+    anchor plus ``origin``, the vector's start on its chromosome.
 
     With the defaults (``source = 2 * target``) an isolated flagged site's
     total is exactly its flank sum, as in earlier releases. Clusters are disjoint, so the parallel
@@ -208,8 +344,7 @@ def correct_kmers(
         total = (
             (flank_sum * width + flank_width // 2) // flank_width if flank_width > 0 else 0
         )
-        probs = np.random.dirichlet(np.ones(width))
-        resampled = np.random.multinomial(total, probs)
+        resampled = keyed_composition(total, width, key, start + origin)
         for j in range(width):
             out_vec[span_lo + j] = resampled[j]
     return out_vec
@@ -223,6 +358,8 @@ def correct_artifact_bases(
     threshold: np.uint = 10,
     strand: str = "+",
     min_reads: np.int64 = 1,
+    key=0,
+    origin=0,
 ) -> np.array:
     """Redraw only the artifact base of each flagged site.
 
@@ -233,7 +370,9 @@ def correct_artifact_bases(
     out the artifact bases of other flagged sites. Every other base keeps
     its input value, so natural structure around the motif is untouched.
     Each flagged site writes only its own artifact base and reads only the
-    input vector, so the parallel loop has no races.
+    input vector, so the parallel loop has no races. Draws are keyed
+    (``keyed_poisson``) by ``key`` and the artifact base's position plus
+    ``origin``, the vector's start on its chromosome.
     """
     out_vec = chromosome_signal_vector.copy()
     if starts.shape[0] == 0:
@@ -262,7 +401,7 @@ def correct_artifact_bases(
             total += chromosome_signal_vector[j]
             count += 1
         mean = total / count if count > 0 else 0.0
-        out_vec[idx] = np.random.poisson(mean)
+        out_vec[idx] = keyed_poisson(mean, key, idx + origin)
     return out_vec
 
 
@@ -274,6 +413,8 @@ def correct_adapter_sites(
     source: np.uint = 10,
     strand: str = "+",
     min_reads=None,
+    key=0,
+    origin=0,
 ) -> np.array:
     """Screen and correct all adapter look-alike sites of one strand in one pass.
 
@@ -294,7 +435,8 @@ def correct_adapter_sites(
     the result does not depend on site order and the loops have no races.
     ``starts`` must not repeat an anchor. ``min_reads``, if given, is a
     per-site int64 array: in both stages a site is flagged only if its
-    artifact base also has at least ``min_reads[i]`` reads.
+    artifact base also has at least ``min_reads[i]`` reads. Draws are keyed
+    as in ``correct_artifact_bases``.
     """
     out_vec = chromosome_signal_vector.copy()
     n = starts.shape[0]
@@ -349,7 +491,7 @@ def correct_adapter_sites(
             chromosome_signal_vector[idx] >= need
             and chromosome_signal_vector[idx] > thresholds[i] * mean
         ):
-            out_vec[idx] = np.random.poisson(mean)
+            out_vec[idx] = keyed_poisson(mean, key, idx + origin)
     return out_vec
 
 

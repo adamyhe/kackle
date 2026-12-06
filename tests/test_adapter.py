@@ -307,7 +307,7 @@ def test_single_pass_screen_rescreens_without_flagged_sites(strand):
     # 500 is left out; 9 is a candidate that is never flagged.
     signal[art] = [500, 100, 9, 4]
     thr = np.full(4, 10.0)
-    draws = np.array([correct_adapter_sites(signal, starts, thr, 10, strand) for _ in range(2000)])
+    draws = np.array([correct_adapter_sites(signal, starts, thr, 10, strand, None, k) for k in range(2000)])
     changed = np.flatnonzero((draws != signal).any(0))
     assert set(changed) == set(art[:2])
     # Only the 500 is flagged in stage 1, so the 100's stage-2 background
@@ -317,7 +317,7 @@ def test_single_pass_screen_rescreens_without_flagged_sites(strand):
     assert abs(draws[:, art[0]].mean() - 126 / 19) < 0.3
     # Per-site thresholds: the lone 4 passes at 3x but not at 10x.
     thr[3] = 3.0
-    flagged = np.array([correct_adapter_sites(signal, starts, thr, 10, strand)[art[3]] for _ in range(200)])
+    flagged = np.array([correct_adapter_sites(signal, starts, thr, 10, strand, None, k)[art[3]] for k in range(200)])
     assert flagged.mean() < 2
 
 
