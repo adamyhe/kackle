@@ -136,7 +136,7 @@ def main():
     records = []
     pass_counter = {}
 
-    def instrumented(signal, starts, source, target, threshold, strand):
+    def instrumented(signal, starts, source, target, threshold, strand, *rest):
         starts_arr = np.asarray(starts)
         if starts_arr.shape[0] > 0:
             key = (strand, int(signal.shape[0]))
@@ -154,7 +154,8 @@ def main():
                 keyed_random.pass_key = zlib.crc32(
                     f"{args.seed}|{strand}|{signal.shape[0]}|{pass_idx}".encode()
                 )
-        return original(signal, starts, source, target, threshold, strand)
+        # Later releases pass more arguments (min_reads, draw key and origin).
+        return original(signal, starts, source, target, threshold, strand, *rest)
 
     module.correct_kmers = instrumented
 
@@ -183,6 +184,10 @@ def main():
             "--resample base and --adapter runs are not",
             file=sys.stderr,
         )
+    if args.exact and hasattr(module, "draw_key") and "--seed" not in cli_args:
+        # Releases with --seed key their draws by (seed, chromosome, strand,
+        # pass, position) themselves; the stand-in above isn't called.
+        cli_args += ["--seed", str(args.seed)]
     sys.argv = ["kackle", *cli_args]
     print(f"[run_version] kackle {kackle_version} exact={args.exact}: {' '.join(cli_args)}")
     entry_point()

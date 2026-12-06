@@ -95,6 +95,12 @@ signal around the motif keeps its shape (`--resample base`). `--resample window`
 0.2.0 behavior: the whole window of `-t` (default 5) bp on each side is
 redrawn from the flanks, which also fills in natural dips at the motif.
 
+The draws are random. `--seed N` makes them reproducible: the same seed and
+inputs give the same output files, whatever `--chrom-workers`,
+`--chunk-size` or `--worker-backend`. Each draw is keyed by the seed, the
+chromosome, the strand, the motif pass and the position. Without `--seed`
+every run draws a fresh seed, which `-v` prints.
+
 A site with no other reads in its neighborhood is flagged even when its
 artifact base holds a single read. `--min-reads N` also requires at least `N`
 reads at the artifact base (default 1, which adds nothing; it applies in

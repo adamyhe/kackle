@@ -48,7 +48,8 @@ many bases, default 10 Mb; `0` = whole chromosomes; `kackle-metaplot` has it too
 `--worker-backend` (`process` default, spawned, or `thread`),
 `--numba-threads` (default `auto`), `-k/--motif KMER[:MISMATCHES]` (repeatable, FASTA mode only,
 defaults to `TGG:0` then `TGGAA:1`), `--out-bed6-prefix` (dump generated FASTA-mode motif sites),
-`--resample` (`base`, the default since 0.3.0, or `window`), `--site-cache DIR` (FASTA mode,
+`--resample` (`base`, the default since 0.3.0, or `window`), `--seed N` (reproducible draws;
+default: a fresh seed per run), `--site-cache DIR` (FASTA mode,
 default `$KACKLE_SITE_CACHE`; see `site_cache.py`), `--adapter SEQ` (FASTA mode, replaces
 `-k`; needs `--resample base`) with `--adapter-min-match` (default `3,5`) and `--adapter-tiers`
 (`LEN[/MAXMM][:FOLD[:MINREADS]]`, default `3/0,4/0:7,8:5,10:3`; no FOLD = `-r`; MINREADS overrides
@@ -72,6 +73,12 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   `correct_artifact_bases` and `correct_adapter_sites`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
   the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference)). No pandas, no file I/O, no Python
   objects beyond NumPy arrays — these are `@njit` compiled and must stay numba-compatible.
+  **Random draws are keyed, never from `np.random`**: the correction kernels take a `key`
+  (`draw_key(seed, chrom, strand, pass)` in `correction.py`) and an `origin` (the vector's start
+  on its chromosome) and draw with `keyed_poisson` / `keyed_composition`, which depend only on
+  the key, the absolute position and a counter. That's what makes `--seed` output independent of
+  chunks, workers and backend, and lets `tests/test_seed.py` check chunked == whole on the real
+  kernels. A new draw must be keyed the same way (a new counter, not a new stream per thread).
 - `motifs.py` — motif spec parsing (`KMER[:MISMATCHES]`), `locate_motif_starts` (sorted int64
   start arrays per strand; backends `numba`, the default, and `python`, which runs `str.find`
   over `mismatch_variants`, is the test reference, and is what `auto` picks when numba JIT is
@@ -124,8 +131,8 @@ other, so only one dense strand array is alive at a time.
 **Chunking.** Chromosomes longer than `chunk_size` are split by `plan_chunks()` at cuts with no
 anchor (any pass, either strand) within `reach = max(source, target)`. Every site reads and writes
 only `[anchor - reach, anchor + reach)`, and clusters link only below `source + target <= 2 *
-reach`, so a chunk's correction is exactly the restriction of the whole-chromosome correction (up to
-random draws). Each chunk task locates only its own sites (`starts_for_region`) or gets sliced BED
+reach`, so a chunk's correction is exactly the restriction of the whole-chromosome correction (draw for
+draw with the same `--seed`). Each chunk task locates only its own sites (`starts_for_region`) or gets sliced BED
 anchors, reads only its own signal, and the parent writes chunks in order as they finish.
 Don't weaken the cut rule: `tests/test_chunking.py` checks chunked == whole byte for byte with a
 deterministic stand-in for the resampler. The comparison harness keys records on signal length, so

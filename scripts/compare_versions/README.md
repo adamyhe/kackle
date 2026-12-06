@@ -19,15 +19,21 @@ scripts/compare_versions/compare.sh -a v0.2.0 -b figwig-pyfaidx -- -r 8
 ## Why outputs can't be compared directly
 
 `correct_kmers` resamples each flagged window with a Dirichlet-multinomial
-draw. The draws come from numba's per-thread RNG and can't be seeded, so two
-runs of the *same* version already differ at every corrected window. The
-scripts separate that noise from real behavior changes in two ways:
+draw. Before `--seed`, the draws came from numba's per-thread RNG and couldn't
+be seeded, so two runs of the *same* version already differ at every
+corrected window. The scripts separate that noise from real behavior changes
+in two ways:
 
-- **Exact mode (`-x`)** disables numba JIT and seeds each resampling draw from
+- **Exact mode (`-x`)** disables numba JIT and keys each resampling draw by
   (strand, pass, anchor position). The same flagged window gets the same draw
   in both versions, so outputs must match wherever the algorithms agree. The
   kernels run as plain Python, so keep inputs small (a few Mb, or a
-  `chrom.sizes` restricted to one or two chromosomes).
+  `chrom.sizes` restricted to one or two chromosomes). For releases before
+  `--seed`, `run_version.py` swaps in an anchor-keyed stand-in for
+  `numpy.random`; releases with `--seed` key their own draws and get
+  `--seed` (`run_version.py --seed`, default 0). The two schemes draw
+  different values, so compare draw for draw only between refs on the same
+  side of `--seed`.
 - **Statistical mode** (the default) runs the real compiled kernels and
   checks properties that don't depend on the random draws (see below).
 

@@ -21,6 +21,18 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   they stay in the look-alike window, so the artifact base is the base before
   the UMI, but are not compared and don't count toward match lengths. Before,
   `N` matched every base and nearly every position became a candidate.
+- `--seed N` (`seed=` in `correct_bigwigs` and `kmer_resample`): the same
+  seed and inputs give the same output, whatever `-w`, `--chunk-size` or
+  `--worker-backend`. Before, the draws came from numba's per-thread
+  generator and couldn't be seeded, so every run differed. Each draw is now a
+  function of the seed, chromosome, strand, motif pass and position, from a
+  counter-based generator: Poisson draws by inversion (mean below 10) or
+  NumPy's PTRS rejection sampler, and window-mode Dirichlet-multinomial draws
+  (all concentrations 1) as uniform random compositions. Without `--seed` a
+  fresh seed is drawn and printed with `-v`. The draws have the same
+  distributions as before, but differ in value, so outputs aren't
+  comparable draw for draw with earlier releases. `kmer_resample` with the
+  same seed reproduces that strand of `correct_bigwigs`.
 - `--site-cache DIR` (default `$KACKLE_SITE_CACHE`; `site_cache_dir=` in
   `FastaMotifSiteProvider` and `AdapterSiteProvider`): located sites are
   stored once per genome and site settings and read back in later runs. On
@@ -76,6 +88,9 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ### Fixed
 
+- `scripts/compare_versions/run_version.py` failed on releases since
+  `--min-reads`, which pass `correct_kmers` more arguments than its wrapper
+  took. Exact mode now also passes `--seed` to releases that have it.
 - `-w`/`--chrom-workers` (and `auto`) was capped at the number of
   chromosomes, not chunks, so a run over one chromosome used no workers
   even when `--chunk-size` split it (chr1 alone: 25 chunks, run serially).
