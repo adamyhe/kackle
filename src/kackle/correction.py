@@ -26,10 +26,10 @@ from kackle.cli_common import (
     KackleArgumentFormatter,
     bigwig_chrom_names,
     intersect_ordered,
-    read_bed6,
     read_chrom_sizes,
     sorted_unique,
 )
+from kackle.bed6 import read_bed6_anchors
 from kackle.computation import (
     correct_adapter_sites,
     correct_artifact_bases,
@@ -642,14 +642,28 @@ def _concat_sites(chunk_sites):
     ]
 
 
-def _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider):
-    if motif_beds is None and motif_site_provider is None:
-        if bed6_fname is None:
-            raise ValueError(
-                "Either bed6_fname, motif_beds, or motif_site_provider must be provided"
-            )
-        motif_beds = [read_bed6(bed6_fname)]
-    return motif_beds
+def _check_site_source(bed6_fname, motif_beds, motif_site_provider):
+    if motif_beds is None and motif_site_provider is None and bed6_fname is None:
+        raise ValueError(
+            "Either bed6_fname, motif_beds, or motif_site_provider must be provided"
+        )
+
+
+def _bed_index(bed6_fname, motif_beds, chroms, strands=("+", "-")):
+    """:func:`bed_anchor_index` for BED tables, or parsed straight from a file.
+
+    A file goes through :func:`kackle.bed6.read_bed6_anchors`, with every
+    thread, instead of a pandas table: same anchors, a fraction of the time
+    and memory.
+    """
+    if motif_beds is not None:
+        return bed_anchor_index(motif_beds, chroms, strands)
+    anchors = read_bed6_anchors(bed6_fname, threads=thread_budget())
+    empty = np.empty(0, dtype=np.int32)
+    return {
+        chrom: {strand: [anchors.get(chrom, {}).get(strand, empty)] for strand in strands}
+        for chrom in chroms
+    }
 
 
 def _run_chromosomes(
@@ -775,14 +789,14 @@ def kmer_resample(
         print(f"Seed {seed}.")
     if getattr(motif_site_provider, "pass_thresholds", None) is not None:
         raise ValueError("adapter site providers are only supported by correct_bigwigs")
-    motif_beds = _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider)
+    _check_site_source(bed6_fname, motif_beds, motif_site_provider)
 
     if chroms is None:
         chroms = ["chr" + str(i) for i in range(1, 23)] + ["chrX", "chrY"]
     chrom_workers = resolve_chrom_workers(chrom_workers, len(chroms))
     parallel = chrom_workers > 1
     if motif_site_provider is None:
-        index = bed_anchor_index(motif_beds, chroms, strands=(strand,))
+        index = _bed_index(bed6_fname, motif_beds, chroms, strands=(strand,))
     task_args = {
         chrom: (
             None,
@@ -919,13 +933,15 @@ def correct_bigwigs(
         print(f"Seed {seed}.")
     strands = ("+", "-")
     in_bw_fnames = {strand: in_bw_fnames[strand] for strand in strands}
-    motif_beds = _resolve_motif_beds(bed6_fname, motif_beds, motif_site_provider)
+    _check_site_source(bed6_fname, motif_beds, motif_site_provider)
     chrom_sizes = [(chrom, int(size)) for chrom, size in chrom_sizes]
     chroms = [chrom for chrom, _ in chrom_sizes]
     if write_jobs is None:
         write_jobs = thread_budget()
     index = (
-        bed_anchor_index(motif_beds, chroms) if motif_site_provider is None else None
+        _bed_index(bed6_fname, motif_beds, chroms)
+        if motif_site_provider is None
+        else None
     )
     can_split = index is not None or hasattr(motif_site_provider, "starts_for_region")
     lengths = (

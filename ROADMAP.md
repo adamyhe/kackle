@@ -194,7 +194,7 @@ For many samples (e.g. reprocessing a large collection):
 
 Done since 0.3.0 (Unreleased): `--site-cache` (locate sites once per
 genome), streamed per-chunk writes, in-place int32 conversion of reads,
-categorical BED6 columns, and a fused metaplot kernel. Remaining:
+categorical BED6 columns, a parallel BED6 parser, and a fused metaplot kernel. Remaining:
 
 - **Read covered intervals instead of dense arrays.** Workers and
   `kackle-metaplot` read each chunk as a dense float32 array (about 40 MB per
