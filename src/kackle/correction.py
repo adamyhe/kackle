@@ -12,7 +12,6 @@ import textwrap
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 
 import numpy as np
-import pandas as pd
 import tqdm
 
 from kackle.bigwig import (
@@ -368,6 +367,8 @@ def _correct_strand_signal(
 
 def _sparse_frame(chrom, positions, values):
     """The ``chrom``/``start``/``end``/``value`` rows ``kmer_resample`` returns."""
+    import pandas as pd  # only the DataFrame APIs need pandas
+
     return pd.DataFrame(
         {
             "chrom": np.full(positions.shape[0], chrom, dtype=object),
@@ -832,6 +833,8 @@ def kmer_resample(
         f"Correcting {'plus' if strand == '+' else 'minus'} strand kmers",
         collect,
     )
+    import pandas as pd
+
     return pd.concat(frames, ignore_index=True)
 
 

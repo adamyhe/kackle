@@ -3,7 +3,6 @@
 import argparse
 
 import numpy as np
-import pandas as pd
 
 from kackle.bigwig import bigwig_chrom_sizes
 
@@ -35,6 +34,8 @@ def read_bed6(bed6_fname):
     table repeats a few values hundreds of millions of times, and strings
     would take about twice the memory.
     """
+    import pandas as pd  # only the DataFrame APIs need pandas
+
     return pd.read_csv(
         bed6_fname,
         sep="\t",
@@ -71,10 +72,21 @@ def sorted_unique(values, return_counts=False):
 
 def read_chrom_sizes(chrom_sizes_fname):
     """Read a two-column chromosome sizes file."""
-    chrom_sizes = pd.read_csv(
-        chrom_sizes_fname, sep="\t", header=None, names=["chrom", "size"]
-    )
-    return [(chrom, int(size)) for chrom, size in chrom_sizes.itertuples(index=False)]
+    chrom_sizes = []
+    with open(chrom_sizes_fname) as fh:
+        for line_number, line in enumerate(fh, 1):
+            line = line.rstrip("\r\n")
+            if not line:
+                continue
+            fields = line.split("\t")
+            try:
+                chrom_sizes.append((fields[0], int(fields[1])))
+            except (IndexError, ValueError):
+                raise ValueError(
+                    f"{chrom_sizes_fname}, line {line_number}: expected "
+                    f"'CHROM<tab>SIZE', got {line!r}"
+                ) from None
+    return chrom_sizes
 
 
 def bigwig_chrom_names(bw_fname):

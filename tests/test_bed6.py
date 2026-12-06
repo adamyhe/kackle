@@ -193,3 +193,38 @@ def test_correct_bigwigs_from_a_bed6_file_matches_tables(tmp_path):
         for sites in ({"bed6_fname": bed}, {"motif_beds": [read_bed6(bed)]})
     ]
     assert frames[0].equals(frames[1])
+
+
+@pytest.mark.parametrize(
+    "starts",
+    [
+        {"+": np.array([0, 9, 10, 99, 2_999_999_999]), "-": np.array([5, 1])},
+        {"-": np.array([7])},
+        {"+": np.array([], dtype=np.int64)},
+        {},
+    ],
+)
+def test_bed6_bytes_matches_to_csv(starts):
+    import io
+
+    from kackle.bed6 import bed6_bytes
+    from kackle.motifs import bed_from_starts
+
+    text = io.StringIO()
+    bed_from_starts("chrUn_KI270302v1", "tgGaa", starts).to_csv(
+        text, sep="\t", header=False, index=False
+    )
+    assert bed6_bytes("chrUn_KI270302v1", "tgGaa", starts) == text.getvalue().encode()
+
+
+def test_clis_and_workers_do_not_import_pandas():
+    # Every spawned worker imports kackle.correction; pandas would add about
+    # 0.3 s to each. Only the DataFrame APIs import it.
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, kackle.correction, kackle.plotting, kackle.adapter;"
+        "assert 'pandas' not in sys.modules, 'pandas imported'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)

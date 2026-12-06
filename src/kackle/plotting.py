@@ -6,7 +6,6 @@ import textwrap
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 
 import numpy as np
-import pandas as pd
 
 from kackle.bed6 import read_bed6_anchors
 from kackle.bigwig import bigwig_chrom_sizes, read_chrom_values
@@ -31,6 +30,8 @@ def motif_beds_from_fasta(
     match_backend="auto",
 ):
     """Locate motif BED rows chromosome-by-chromosome from FASTA."""
+    import pandas as pd  # only the DataFrame APIs need pandas
+
     provider = FastaMotifSiteProvider(
         fasta_fname,
         motif_specs,
@@ -434,7 +435,7 @@ def metaplot_profiles(
 def sites_by_chrom(bed):
     """Split a BED6 table into ``{chrom: {strand: starts}}``, in first-seen chrom order."""
     # Groupby on a categorical column follows category order, not file order.
-    sites = {chrom: {} for chrom in pd.unique(bed["chrom"])}
+    sites = {chrom: {} for chrom in bed["chrom"].unique()}
     for (chrom, strand), rows in bed.groupby(["chrom", "strand"], sort=False, observed=True):
         if strand in STRAND_ABSOLUTE:
             sites[chrom][strand] = rows["start"].to_numpy(np.int64)
