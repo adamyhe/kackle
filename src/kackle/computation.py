@@ -172,10 +172,12 @@ def correct_kmers(
        ``source - target`` bases just outside that span on each side, so
        neither can contain another cluster's spike. The span is redrawn with
        a Dirichlet-multinomial whose total is the flank sum scaled by
-       ``span_width / (2 * target)``.
+       ``span_width / flank_width``, with ``flank_width = 2 * (source -
+       target)``, so the span gets the flanks' per-base level. With
+       ``source <= target`` there are no flank bases and the span is zeroed.
 
-    An isolated flagged site is a cluster of one, whose total is exactly its
-    flank sum, as in earlier releases. Clusters are disjoint, so the parallel
+    With the defaults (``source = 2 * target``) an isolated flagged site's
+    total is exactly its flank sum, as in earlier releases. Clusters are disjoint, so the parallel
     resampling has no write races, and only target spans are modified.
     """
     out_vec = chromosome_signal_vector.copy()
@@ -201,8 +203,11 @@ def correct_kmers(
         for j in range(span_hi, last + source):
             flank_sum += chromosome_signal_vector[j]
         width = span_hi - span_lo
-        # Width-scaled total, rounded half up; equals flank_sum when isolated.
-        total = (flank_sum * width + target) // (2 * target)
+        # The flanks' per-base level times the span width, rounded half up.
+        flank_width = 2 * (source - target)
+        total = (
+            (flank_sum * width + flank_width // 2) // flank_width if flank_width > 0 else 0
+        )
         probs = np.random.dirichlet(np.ones(width))
         resampled = np.random.multinomial(total, probs)
         for j in range(width):

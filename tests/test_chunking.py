@@ -33,7 +33,7 @@ SPECS = ["TGG:0", "TGGAA:1"]
 def deterministic_correct_kmers(values, starts, source, target, threshold, strand, min_reads=1):
     """``correct_kmers`` with the real screen and clustering, minus the randomness.
 
-    Each cluster's span gets its width-scaled flank total spread evenly
+    Each cluster's span gets its flank level times its width, spread evenly
     (remainder to the first bases), so chunked and whole-chromosome runs can
     be compared byte for byte.
     """
@@ -51,7 +51,8 @@ def deterministic_correct_kmers(values, starts, source, target, threshold, stran
         lo, hi = first - target, last + target
         flank = int(values[first - source : lo].sum() + values[hi : last + source].sum())
         width = hi - lo
-        total = (flank * width + target) // (2 * target)
+        flank_width = 2 * (source - target)
+        total = (flank * width + flank_width // 2) // flank_width if flank_width > 0 else 0
         fill = np.full(width, total // width, dtype=values.dtype)
         fill[: total % width] += 1
         out[lo:hi] = fill
