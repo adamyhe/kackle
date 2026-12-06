@@ -112,6 +112,9 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   it equals grouping a `read_bed6` table). Both CLIs' `-b` go through it; library callers
   passing `motif_beds` tables still use `bed_anchor_index`. `tests/test_bed6.py` checks it
   against `read_bed6` + `bed_anchor_index`.
+- pandas is imported lazily, only inside functions that take or return DataFrames; the CLIs
+  and their spawned workers never load it (`tests/test_bed6.py` checks). Keep new CLI-path code
+  pandas-free. `bed6.bed6_bytes` writes `--out-bed6-prefix` rows.
 - `bigwig.py` — the only boundary between in-memory dense arrays/sparse DataFrames and on-disk
   bigWig files, via `figwig` (`BigWigReader`, and `open_bigwig_writer` / `write_chrom_intervals`
   for streaming per-chromosome writes, or `write_bigwig` for a whole DataFrame).
