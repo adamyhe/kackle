@@ -441,13 +441,31 @@ def test_site_count_vector_widens_dtype_for_many_duplicates(duplicates, dtype):
     np.testing.assert_array_equal(counts, want[2])
 
 
-def test_dense_signal_in_place_handles_abs_and_non_finite():
-    from kackle.plotting import _dense_signal
+@pytest.mark.parametrize("absolute", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32])
+def test_track_window_sums_matches_brute_force(absolute, dtype):
+    from kackle.computation import track_window_sums
+    from kackle.plotting import _site_count_vector
 
-    values = np.array([-1.0, np.inf, -3.0, np.nan, 5.0], dtype=np.float32)
-    out = _dense_signal(values, 4, absolute=True, in_place=True)
-    assert np.shares_memory(out, values)
-    assert out.tolist() == [1.0, 0.0, 3.0, 0.0]
+    rng = np.random.default_rng(3)
+    length, flank = 50_000, 7
+    signal = np.where(rng.random(length) < 0.05, rng.integers(-9, 10, length), 0).astype(dtype)
+    if dtype != np.int32:
+        signal[[10, 500, 4000]] = [np.nan, np.inf, -np.inf]  # skipped, like 0
+    centers = np.sort(rng.integers(-2 * flank, length + 2 * flank, 3_000))
+    centers = np.concatenate([centers, centers[::5]])  # repeated sites count twice
+    site_count = _site_count_vector(np.sort(centers), length, flank)
+
+    clean = np.where(np.isfinite(signal), signal, 0).astype(np.float64)
+    if absolute:
+        clean = np.abs(clean)
+    want = np.zeros(2 * flank + 1)
+    for j, k in enumerate(range(-flank, flank + 1)):
+        at = centers + k
+        at = at[(at >= 0) & (at < length)]
+        want[j] = clean[at].sum()
+    got = track_window_sums(signal, site_count, flank, absolute)
+    np.testing.assert_array_equal(got, want)
 
 
 @pytest.mark.parametrize("mode", ["bed", "fasta"])

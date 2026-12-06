@@ -28,11 +28,13 @@ from kackle.cli_common import (
     intersect_ordered,
     read_bed6,
     read_chrom_sizes,
+    sorted_unique,
 )
 from kackle.computation import (
     correct_adapter_sites,
     correct_artifact_bases,
     correct_kmers,
+    float_to_counts,
 )
 from kackle.adapter import AdapterSiteProvider, parse_min_match, parse_tiers
 from kackle.motifs import FastaMotifSiteProvider
@@ -321,11 +323,16 @@ def _correct_strand_signal(
     returning.
     """
     region = {} if end is None and not start else {"start": start, "end": end}
-    values = read_chrom_values(bw_fname, chrom, n_jobs=n_jobs, **region).astype(
-        np.int32
-    )
-    if strand == "-":
-        np.abs(values, out=values)
+    raw = read_chrom_values(bw_fname, chrom, n_jobs=n_jobs, **region)
+    if raw.dtype == np.float32 and raw.flags.c_contiguous and raw.flags.writeable:
+        # Convert the read buffer in place rather than allocating int32 counts.
+        values = raw.view(np.int32)
+        float_to_counts(raw, values, strand == "-")
+    else:
+        values = raw.astype(np.int32)
+        if strand == "-":
+            np.abs(values, out=values)
+    del raw
     if pass_thresholds is not None:
         # One combined pass (adapter mode): every array is a threshold tier.
         starts = np.concatenate([np.asarray(a, dtype=np.int32) for a in anchor_arrays])
@@ -591,7 +598,7 @@ def _fasta_anchors_near(provider, chrom):
         for spec, starts in zip(provider.motif_specs, spec_starts):
             parts.append(starts["+"])
             parts.append(starts["-"] + len(spec.motif))
-        anchors = np.unique(np.concatenate(parts))
+        anchors = sorted_unique(np.concatenate(parts))
         return anchors[(anchors >= lo) & (anchors < hi)]
 
     return anchors_near
@@ -599,7 +606,7 @@ def _fasta_anchors_near(provider, chrom):
 
 def _sorted_anchors_near(strand_anchors):
     """``anchors_near`` for :func:`plan_chunks` from in-memory per-pass anchor arrays."""
-    anchors = np.unique(
+    anchors = sorted_unique(
         np.concatenate(
             [np.empty(0, dtype=np.int64)]
             + [a.astype(np.int64) for arrays in strand_anchors.values() for a in arrays]

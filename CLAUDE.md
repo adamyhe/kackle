@@ -70,7 +70,8 @@ outside motif windows, and isolated windows must keep their sums. It compares in
 
 - `computation.py` — numba hot-path kernels only (`artifact_mask_serial/parallel`,
   `resample_dirmult`, `resample_empirical`, `correct_kmers`, the base-only kernels
-  `correct_artifact_bases` and `correct_adapter_sites`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
+  `correct_artifact_bases` and `correct_adapter_sites`, `float_to_counts` (in-place float32 read
+  buffer → int32 counts), the metaplot sum `track_window_sums`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
   the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference)). No pandas, no file I/O, no Python
   objects beyond NumPy arrays — these are `@njit` compiled and must stay numba-compatible.
   **Random draws are keyed, never from `np.random`**: the correction kernels take a `key`
@@ -118,7 +119,8 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   chromosome, or `--chunk-size` chunk, at a time. A chunk owns the sites that start in it and
   reads its tracks with `flank` bases of margin, so chunk sums add up exactly. It locates sites
   per chunk inside the workers, reads each track
-  densely once, and sums `sig[p] * n_sites[p - k]` over the track's *nonzero* bases instead of
+  densely once, and sums `sig[p] * n_sites[p - k]` over the track's *nonzero* bases (the fused
+  numba kernel `track_window_sums` in `computation.py`, one pass per track) instead of
   reading a window per site. It never builds a genome-wide site table. `metaplot_profile` (windowed
   reads, batched) is kept as the reference implementation the tests compare against.
 

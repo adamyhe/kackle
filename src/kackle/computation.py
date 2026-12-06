@@ -720,3 +720,49 @@ def motif_window_mask(codes, pattern, max_mismatches):
         for i in range(width):
             window[i] = counts[i] <= max_mismatches
     return out
+
+
+@njit(parallel=True, cache=True)
+def track_window_sums(signal, site_count, flank, absolute):
+    """Metaplot sums ``sum_i signal[c_i + k]`` for ``k`` in ``[-flank, flank]``.
+
+    ``site_count[q + flank]`` is the number of sites starting at ``q`` (see
+    ``kackle.plotting._site_count_vector``). One pass over ``signal`` adds
+    each nonzero, finite base ``p`` (its absolute value with ``absolute``)
+    times ``site_count[p - k + flank]`` to offset ``k``, so only covered
+    bases cost anything and no position arrays are built. Blocks of bases
+    are summed in parallel into their own rows, then added up.
+    """
+    n = signal.shape[0]
+    w = 2 * flank + 1
+    # A fixed block count (enough for any thread count) keeps the kernel cacheable.
+    blocks = min(256, n // 4096 + 1)
+    size = (n + blocks - 1) // blocks
+    partial = np.zeros((blocks, w), dtype=np.float64)
+    for b in prange(blocks):
+        for p in range(b * size, min(n, (b + 1) * size)):
+            v = np.float64(signal[p])
+            if v == 0.0 or not np.isfinite(v):
+                continue
+            if absolute and v < 0.0:
+                v = -v
+            # Offset index j = k + flank reads site_count[p - k + flank].
+            top = p + 2 * flank
+            for j in range(w):
+                partial[b, j] += v * site_count[top - j]
+    return partial.sum(axis=0)
+
+
+@njit(parallel=True, cache=True)
+def float_to_counts(values, counts, absolute):
+    """``counts[i] = int32(values[i])`` (of ``abs(values[i])`` with ``absolute``).
+
+    ``counts`` may be ``values.view(np.int32)``: each base is read before it
+    is overwritten, so a float32 read buffer becomes int32 counts without a
+    second array. Truncates toward zero, as ``astype(np.int32)`` does.
+    """
+    for i in prange(values.shape[0]):
+        x = values[i]
+        if absolute and x < 0:
+            x = -x
+        counts[i] = np.int32(x)

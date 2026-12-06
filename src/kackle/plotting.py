@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from kackle.bigwig import bigwig_chrom_sizes, read_chrom_values
+from kackle.computation import track_window_sums
 from kackle.cli_common import (
     DEFAULT_MOTIFS,
     KackleArgumentFormatter,
@@ -16,6 +17,7 @@ from kackle.cli_common import (
     intersect_ordered,
     read_bed6,
     read_chrom_sizes,
+    sorted_unique,
 )
 from kackle.motifs import FastaMotifSiteProvider
 from kackle.motifs import fasta_chrom_names
@@ -137,27 +139,6 @@ def metaplot_profile(
 # ---------------------------------------------------------------------------
 
 
-def _dense_signal(values, length, absolute, in_place=False):
-    """Trim to ``length``, optionally take ``abs``, and zero non-finite values.
-
-    With ``in_place``, ``values`` (a writable float array the caller owns) is
-    modified instead of copied, which avoids a second chromosome-sized array.
-    """
-    values = np.asarray(values)[:length]
-    in_place = (
-        in_place and values.flags.writeable and np.issubdtype(values.dtype, np.floating)
-    )
-    if absolute:
-        values = np.abs(values, out=values) if in_place else np.abs(values)
-    finite = np.isfinite(values)
-    if not finite.all():
-        if in_place:
-            values[~finite] = 0.0
-        else:
-            values = np.where(finite, values, 0.0)
-    return values
-
-
 def _site_count_vector(centers, length, flank):
     """Per-base site multiplicity, shifted by ``flank`` so index ``q + flank`` is site ``q``.
 
@@ -168,7 +149,7 @@ def _site_count_vector(centers, length, flank):
     chromosomes.
     """
     keep = centers[(centers >= -flank) & (centers < length + flank)] + flank
-    positions, multiplicity = np.unique(keep, return_counts=True)
+    positions, multiplicity = sorted_unique(keep, return_counts=True)
     top = int(multiplicity.max()) if multiplicity.size else 0
     dtype = np.uint8 if top <= 0xFF else np.uint16 if top <= 0xFFFF else np.uint32
     site_count = np.zeros(length + 2 * flank, dtype=dtype)
@@ -183,17 +164,6 @@ def _window_counts(sorted_centers, length, flank):
         sorted_centers, -offsets
     )
     return np.maximum(counts, 0).astype(np.int64)
-
-
-def _track_window_sum(signal, site_count, flank):
-    """``sum_i signal[c_i + k]`` for each offset, via the nonzero bases of ``signal``."""
-    pos = np.flatnonzero(signal)
-    vals = signal[pos].astype(np.float64)
-    track_sum = np.empty(2 * flank + 1, dtype=np.float64)
-    for j, k in enumerate(range(-flank, flank + 1)):
-        # pos - k + flank is always within [0, length + 2 * flank).
-        track_sum[j] = np.dot(vals, site_count[pos - k + flank])
-    return track_sum
 
 
 def chrom_window_sums(before_values, after_values, centers, flank, absolute=False):
@@ -221,7 +191,7 @@ def chrom_window_sums(before_values, after_values, centers, flank, absolute=Fals
         return zeros, zeros.copy(), counts
     site_count = _site_count_vector(centers, length, flank)
     before_sum, after_sum = (
-        _track_window_sum(_dense_signal(values, length, absolute), site_count, flank)
+        track_window_sums(np.ascontiguousarray(values[:length]), site_count, flank, absolute)
         for values in (before_values, after_values)
     )
     return before_sum, after_sum, counts
@@ -301,9 +271,9 @@ def _chrom_profile_task(chrom, bigwigs, chrom_sites, provider, flank, region=Non
                 values = read_chrom_values(fname, chrom)
             else:
                 values = read_chrom_values(fname, chrom, start=read_from, end=read_to)
-            signal = _dense_signal(values, span, absolute, in_place=True)
-            sums.append(_track_window_sum(signal, site_count, flank))
-            del values, signal
+            values = np.ascontiguousarray(values[:span])
+            sums.append(track_window_sums(values, site_count, flank, absolute))
+            del values
         del site_count
         out[strand] = (sums[0], sums[1], counts)
     return out
@@ -464,7 +434,7 @@ def metaplot_profiles(
 def sites_by_chrom(bed):
     """Split a BED6 table into ``{chrom: {strand: starts}}``, in first-seen chrom order."""
     sites = {}
-    for (chrom, strand), rows in bed.groupby(["chrom", "strand"], sort=False):
+    for (chrom, strand), rows in bed.groupby(["chrom", "strand"], sort=False, observed=True):
         if strand in STRAND_ABSOLUTE:
             sites.setdefault(chrom, {})[strand] = rows["start"].to_numpy(np.int64)
     return sites
