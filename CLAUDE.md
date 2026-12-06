@@ -126,7 +126,7 @@ anchor (any pass, either strand) within `reach = max(source, target)`. Every sit
 only `[anchor - reach, anchor + reach)`, and clusters link only below `source + target <= 2 *
 reach`, so a chunk's correction is exactly the restriction of the whole-chromosome correction (up to
 random draws). Each chunk task locates only its own sites (`starts_for_region`) or gets sliced BED
-anchors, reads only its own signal, and the parent reassembles chunks per chromosome before writing.
+anchors, reads only its own signal, and the parent writes chunks in order as they finish.
 Don't weaken the cut rule: `tests/test_chunking.py` checks chunked == whole byte for byte with a
 deterministic stand-in for the resampler. The comparison harness keys records on signal length, so
 it needs `--chunk-size 0`.
