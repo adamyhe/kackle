@@ -47,12 +47,20 @@ def open_bigwig_writer(bw_fname, chrom_sizes, n_jobs=8):
 
 
 def write_chrom_intervals(writer, chrom, starts, values, ends=None):
-    """Write one chromosome's intervals (per-base when ``ends`` is omitted)."""
+    """Write intervals on one chromosome (per-base when ``ends`` is omitted).
+
+    A chromosome may be written over several calls, each after the last one's
+    intervals. Float values are passed as they are: figwig stores float32, so
+    widening float32 to float64 first would only cost memory.
+    """
     starts = np.asarray(starts, dtype=np.int64)
     if starts.shape[0] == 0:
         return
     ends = starts + 1 if ends is None else np.asarray(ends, dtype=np.int64)
-    writer.write(chrom, starts, np.asarray(values, dtype=np.float64), ends=ends)
+    values = np.asarray(values)
+    if values.dtype.kind != "f":
+        values = values.astype(np.float64)
+    writer.write(chrom, starts, values, ends=ends)
 
 
 def write_bigwig(bed_df, bw_fname, chrom_sizes, n_jobs=8):
