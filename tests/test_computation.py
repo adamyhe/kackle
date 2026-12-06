@@ -243,3 +243,15 @@ def test_correct_kmers_minus_strand_uses_anchor_as_artifact_position():
 
     assert corrected[95:105].sum() == _flank_sum(signal, 100, 100, 10, 5)
     assert corrected.max() < 500
+
+
+@pytest.mark.parametrize("absolute", [False, True])
+def test_float_to_counts_converts_a_read_buffer_in_place(absolute):
+    from kackle.computation import float_to_counts
+
+    raw = np.array([0.0, 3.0, -2.0, 7.9, -7.9, 1e6, -0.5], dtype=np.float32)
+    want = (np.abs(raw) if absolute else raw).astype(np.int32)
+    counts = raw.view(np.int32)
+    float_to_counts(raw, counts, absolute)
+    assert np.shares_memory(counts, raw)
+    assert counts.tolist() == want.tolist()

@@ -78,6 +78,19 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   level. It is now scaled by `span_width / (2 * (source - target))`. Output
   is unchanged at the defaults (10 and 5) and in base mode, the default.
 
+- **`kackle-metaplot` sums are a fused numba kernel** (`track_window_sums`):
+  one parallel pass over each track's covered bases instead of `2 * flank +
+  1` NumPy gathers, also skipping non-finite values and taking absolute
+  values in the same pass. On hg38 (PROseq_2) a `-w 1` run took 37 s instead
+  of 77 s, with byte-identical output tables.
+- **BED6 input uses less memory**: `chrom`, `name` and `strand` are read as
+  categoricals instead of strings. With a genome-wide TGG BED6 (107M rows),
+  the parent's peak fell from 7.2 to 3.7 GB in `kackle` (wall 140 s to
+  about 108 s) and from 8.3 to 4.7 GB in `kackle-metaplot` (70 s to 44 s).
+- **Workers convert reads to counts in place** (`float_to_counts`): the
+  float32 read buffer becomes the int32 counts, instead of a second array
+  from `astype`. A default hg38 run at `-w 16` took 15.6–16.2 s instead of
+  17.0–17.8 s in the same job, and 29 s instead of 32 s at `-w 1`.
 - **Less memory for deep data**: `kackle` writes each chunk to the output
   bigWigs as soon as it and every chunk before it are done, instead of holding
   a chromosome's chunks and concatenating them, and passes float32 values

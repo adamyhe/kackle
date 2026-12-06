@@ -738,3 +738,18 @@ def test_one_chromosome_fans_out_over_its_chunks(tmp_path, monkeypatch, chunk_si
     )
     assert seen["tasks"] >= (10 if chunk_size else 1)
     assert seen["workers"] == expected
+
+
+def test_read_bed6_uses_categories_and_groups_by_observed_chroms(tmp_path):
+    from kackle.cli_common import read_bed6
+
+    bed = tmp_path / "sites.bed"
+    bed.write_text("chr2\t5\t8\tTGG\t0\t+\nchr1\t9\t12\tTGG\t0\t-\nchr2\t20\t23\tTGG\t0\t-\n")
+    table = read_bed6(bed)
+    for col in ("chrom", "name", "strand"):
+        assert isinstance(table[col].dtype, pd.CategoricalDtype)
+    index = cli.bed_anchor_index([table], ["chr1", "chr2", "chr3"])
+    assert index["chr2"]["+"][0].tolist() == [5]
+    assert index["chr2"]["-"][0].tolist() == [23]
+    assert index["chr1"]["-"][0].tolist() == [12]
+    assert index["chr3"]["+"][0].size == 0

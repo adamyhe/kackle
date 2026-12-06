@@ -192,26 +192,23 @@ For many samples (e.g. reprocessing a large collection):
   Wall times vary by about 40% between jobs on shared nodes, so compare
   within one job.
 
-Remaining, roughly in order of payoff:
+Done since 0.3.0 (Unreleased): `--site-cache` (locate sites once per
+genome), streamed per-chunk writes, in-place int32 conversion of reads,
+categorical BED6 columns, and a fused metaplot kernel. Remaining:
 
-1. ~~**Locate sites once per genome.**~~ Done: `--site-cache` (Unreleased).
-2. **Dense float64 reads.** Each chunk's strand is read as a dense float64
-   array and converted to int32 (about 120 MB per 10 Mb chunk). Reading as
-   int32 directly, or reading covered intervals, would cut the per-worker
-   peak.
-3. **BED6 mode reads `chrom`/`name` with the pandas `string` dtype.** The BED
-   is now grouped once (`bed_anchor_index`); reading `chrom` as a category
-   would also shrink the loaded table.
-4. **`kackle-metaplot`:**
-   - **A numba kernel for the sparse sum.** `chrom_window_sums` does
-     `2 * flank + 1` NumPy gathers over each track's nonzero bases; a fused
-     loop would be faster.
-   - **Read covered intervals instead of dense chromosomes.** Each track is
-     read as a dense float array (about 80 MB per 10 Mb chunk), but PRO-seq covers
-     only a few percent of bases. Depends on whether figwig can return
-     intervals (not yet checked).
-   - Caching sites across invocations is no longer worth it: locating all
-     hg38 sites takes about 40 CPU-seconds.
+- **Read covered intervals instead of dense arrays.** Workers and
+  `kackle-metaplot` read each chunk as a dense float32 array (about 40 MB per
+  10 Mb), though PRO-seq covers well under 1% of bases. figwig 0.3's reader
+  only returns dense windows, so this needs an interval reader there first.
+  Worker peak memory (about 180 MB at `-w 16`) is mostly the interpreter,
+  numba and the correction kernels' output copy, not the read buffer: the
+  in-place conversion didn't lower it.
+- **The parent at extreme depth.** With streamed writes it reaches about 3 GB
+  on synthetic signal covering 30% of bases (real samples: under 1 GB),
+  mostly finished chunks waiting for an earlier, slower one. Capping chunks
+  in flight didn't help consistently (see #21).
+- Caching sites across `kackle-metaplot` invocations is no longer worth it:
+  locating all hg38 sites takes about 40 CPU-seconds.
 
 **Plot features** (not performance): overlay several "after" tracks in one
 figure, and show each motif spec separately instead of pooling them.

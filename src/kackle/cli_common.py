@@ -29,19 +29,24 @@ class KackleArgumentFormatter(
 
 
 def read_bed6(bed6_fname):
-    """Read a BED6 file with kmer candidate sites."""
+    """Read a BED6 file with kmer candidate sites.
+
+    ``chrom``, ``name`` and ``strand`` are categorical: a genome-wide site
+    table repeats a few values hundreds of millions of times, and strings
+    would take about twice the memory.
+    """
     return pd.read_csv(
         bed6_fname,
         sep="\t",
         header=None,
         names=["chrom", "start", "end", "name", "score", "strand"],
         dtype={
-            "chrom": "string",
+            "chrom": "category",
             "start": np.int32,
             "end": np.int32,
-            "name": "string",
+            "name": "category",
             "score": np.int32,
-            "strand": "string",
+            "strand": "category",
         },
     )
 
