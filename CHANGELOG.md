@@ -83,10 +83,15 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   1` NumPy gathers, also skipping non-finite values and taking absolute
   values in the same pass. On hg38 (PROseq_2) a `-w 1` run took 37 s instead
   of 77 s, with byte-identical output tables.
-- **BED6 input uses less memory**: `chrom`, `name` and `strand` are read as
-  categoricals instead of strings. With a genome-wide TGG BED6 (107M rows),
-  the parent's peak fell from 7.2 to 3.7 GB in `kackle` (wall 140 s to
-  about 108 s) and from 8.3 to 4.7 GB in `kackle-metaplot` (70 s to 44 s).
+- **BED6 mode is 2.7× faster and uses half the memory.** Chunk planning
+  merged each chromosome's anchors with `np.unique`, which in NumPy 2.4
+  hashes before sorting; on a genome-wide TGG BED6 (107M rows) that took
+  62 s in the parent while the workers waited. It now sorts
+  (`sorted_unique`, also used for metaplot site counts). `chrom`, `name` and
+  `strand` are read as categoricals instead of strings. On hg38 (PROseq_2,
+  `-w 16`) `kackle -b` took 42 s instead of 115 s, and the parent's peak
+  fell from 7.3 to 3.7 GB; `kackle-metaplot -b` took 44 s instead of 59 s
+  (8.5 to 5.6 GB). Most of what's left is parsing the text (about 24 s).
 - **Workers convert reads to counts in place** (`float_to_counts`): the
   float32 read buffer becomes the int32 counts, instead of a second array
   from `astype`. A default hg38 run at `-w 16` took 15.6–16.2 s instead of
