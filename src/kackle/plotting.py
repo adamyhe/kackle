@@ -8,6 +8,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import numpy as np
 import pandas as pd
 
+from kackle.bed6 import read_bed6_anchors
 from kackle.bigwig import bigwig_chrom_sizes, read_chrom_values
 from kackle.computation import track_window_sums
 from kackle.cli_common import (
@@ -15,7 +16,6 @@ from kackle.cli_common import (
     KackleArgumentFormatter,
     bigwig_chrom_names,
     intersect_ordered,
-    read_bed6,
     read_chrom_sizes,
     sorted_unique,
 )
@@ -433,10 +433,24 @@ def metaplot_profiles(
 
 def sites_by_chrom(bed):
     """Split a BED6 table into ``{chrom: {strand: starts}}``, in first-seen chrom order."""
-    sites = {}
+    # Groupby on a categorical column follows category order, not file order.
+    sites = {chrom: {} for chrom in pd.unique(bed["chrom"])}
     for (chrom, strand), rows in bed.groupby(["chrom", "strand"], sort=False, observed=True):
         if strand in STRAND_ABSOLUTE:
-            sites.setdefault(chrom, {})[strand] = rows["start"].to_numpy(np.int64)
+            sites[chrom][strand] = rows["start"].to_numpy(np.int64)
+    return {chrom: by_strand for chrom, by_strand in sites.items() if by_strand}
+
+
+def sites_from_bed6(bed6_fname, threads=None):
+    """:func:`sites_by_chrom` of a BED6 file, parsed without a pandas table."""
+    sites = {}
+    anchors = read_bed6_anchors(
+        bed6_fname, minus_anchor="start", dtype=np.int64, threads=threads
+    )
+    for chrom, by_strand in anchors.items():
+        kept = {strand: starts for strand, starts in by_strand.items() if len(starts)}
+        if kept:
+            sites[chrom] = kept
     return sites
 
 
@@ -670,14 +684,14 @@ def parse_metaplot_args():
 
 def run_metaplot():
     """Run the before/after metaplot workflow."""
-    from kackle.correction import chunk_count, resolve_chrom_workers
+    from kackle.correction import chunk_count, resolve_chrom_workers, thread_budget
 
     args = parse_metaplot_args()
     bigwigs = _bigwig_pairs(
         args.before_pl_bw, args.before_mn_bw, args.after_pl_bw, args.after_mn_bw
     )
     if args.bed6:
-        sites = sites_by_chrom(read_bed6(args.bed6))
+        sites = sites_from_bed6(args.bed6, threads=thread_budget())
         chroms, provider = list(sites), None
     else:
         sites = None
