@@ -64,7 +64,7 @@ the short 1-mismatch matches; bare TGG has its own `3/0` tier at `-r` and
 keeps a minimum of 1. On the 6 samples (artifact base / flank,
 `results/lowcount_validate2`):
 
-| class | 0.3.0 | now |
+| class | 0.3.0 | 0.4.0 |
 |---|---|---|
 | exact TGG | 0.73–0.84 | 0.73–0.84 |
 | exact TGGA | 1.08–1.28 | 0.97–1.15 |
@@ -171,7 +171,7 @@ Profiled on hg38 (PROseq_2, one 16-core node; `kackle_realdata/results/floor`
 and `results/matcher`, timeline harness `scripts/floor_timing.py`). The 0.3.0
 "floor" of about 17 s at `-w 16` was not fixed costs: start-up, chunk
 planning and writing together take about 3.5 s, and 82% of worker time
-(169 of 205 CPU-s) was site location. Since the faster matchers (Unreleased),
+(169 of 205 CPU-s) was site location. Since the faster matchers (0.4.0),
 a default run takes 7.7 s and about 100 CPU-s, `--adapter` 9.9 s and 136
 CPU-s. Worker time is now location 25, correction kernels 30, reads 8, and
 sparsifying and dtype conversion 11 CPU-s.
@@ -192,9 +192,10 @@ For many samples (e.g. reprocessing a large collection):
   Wall times vary by about 40% between jobs on shared nodes, so compare
   within one job.
 
-Done since 0.3.0 (Unreleased): `--site-cache` (locate sites once per
+Done in 0.4.0: `--site-cache` (locate sites once per
 genome), streamed per-chunk writes, in-place int32 conversion of reads,
-categorical BED6 columns, a parallel BED6 parser, and a fused metaplot kernel. Remaining:
+categorical BED6 columns, a parallel BED6 parser, a fused metaplot kernel, and
+CLIs that never import pandas. Remaining:
 
 - **Read covered intervals instead of dense arrays.** Workers and
   `kackle-metaplot` read each chunk as a dense float32 array (about 40 MB per

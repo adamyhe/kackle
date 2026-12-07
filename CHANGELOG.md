@@ -7,6 +7,16 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-06
+
+Output differs from 0.3.0 in value, not in distribution: random draws are now
+keyed by seed and position (`--seed N` makes runs reproducible), so outputs
+don't match 0.3.0 draw for draw. `--adapter` output also changes (a tier
+matching fix, and 2 reads required at sites in no tier), as does
+`--resample window` with non-default `-s`/`-t`. Runs are faster and use less
+memory throughout, most of all in BED6 mode, and the CLIs no longer
+import pandas.
+
 ### Added
 
 - `--min-reads N` (`min_reads=` in `correct_bigwigs` and `kmer_resample`):
@@ -83,27 +93,21 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   1` NumPy gathers, also skipping non-finite values and taking absolute
   values in the same pass. On hg38 (PROseq_2) a `-w 1` run took 37 s instead
   of 77 s, with byte-identical output tables.
-- **BED6 mode is 2.7× faster and uses half the memory.** Chunk planning
-  merged each chromosome's anchors with `np.unique`, which in NumPy 2.4
-  hashes before sorting; on a genome-wide TGG BED6 (107M rows) that took
-  62 s in the parent while the workers waited. It now sorts
-  (`sorted_unique`, also used for metaplot site counts). `chrom`, `name` and
-  `strand` are read as categoricals instead of strings. On hg38 (PROseq_2,
-  `-w 16`) `kackle -b` took 42 s instead of 115 s, and the parent's peak
-  fell from 7.3 to 3.7 GB; `kackle-metaplot -b` took 44 s instead of 59 s
-  (8.5 to 5.6 GB). Most of what's left is parsing the text (about 24 s).
-- **BED6 files are parsed in parallel, straight into anchors**
-  (`kackle.bed6.read_bed6_anchors`), instead of into a six-column pandas
-  table that was then grouped. Only the anchor of each site is kept, in file
-  order, so the anchors (and outputs) are unchanged. On hg38 (PROseq_2, the
-  107M-row TGG BED6, `-w 16`) `kackle -b` took 20–25 s instead of 38–41 s
-  with the parent's peak at 1.3 GB instead of 3.7 GB (44 s instead of 62 s at
-  `-w 1`), and `kackle-metaplot -b` took 22–29 s instead of 40–59 s with
-  the parent at 1.6–1.8 GB instead of 4.5–4.8 GB. The parse alone takes
-  about 2.5 s instead of 25 s. `.gz`, `.bz2` and `.xz` files are read on the
-  fly, lines may have more than six columns, and a malformed line is named
-  with its byte offset. Library callers passing `motif_beds` tables are
-  unaffected.
+- **BED6 mode is about 5× faster and uses a fifth of the memory.** BED6
+  files are parsed in parallel with numba straight into anchor arrays
+  (`kackle.bed6.read_bed6_anchors`) instead of into a six-column pandas
+  table that was then grouped, and chunk planning sorts anchors instead of
+  calling `np.unique`, which in NumPy 2.4 hashes first and took 62 s on a
+  genome-wide TGG BED6 (107M rows) while the workers waited. Anchors keep
+  file order, so outputs are unchanged. On hg38 (PROseq_2, that BED6,
+  `-w 16`) `kackle -b` takes 20–25 s instead of 115 s, with the parent's
+  peak at 1.3 GB instead of 7.3 GB; `kackle-metaplot -b` takes 22–29 s
+  instead of 59 s (1.6–1.8 GB instead of 8.5 GB). The parse alone takes
+  about 2.5 s. `.gz`, `.bz2` and `.xz` files are read on the fly, lines may
+  have more than six columns, and a malformed line is named with its byte
+  offset. Library callers passing `motif_beds` tables still go through
+  pandas, now with categorical `chrom`, `name` and `strand` columns
+  (`read_bed6`).
 - **pandas is imported only by the DataFrame APIs** (`read_bed6`,
   `kmer_resample`, `bed_from_starts`, `locate_motif*`,
   `motif_beds_from_fasta`), not by the CLIs or their spawned workers, which
@@ -316,7 +320,8 @@ nearby flagged sites are no longer corrupted by parallel races. Pass
   sequential motif passes (`TGG:0` then `TGGAA:1` by default), and numba
   correction kernels.
 
-[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/adamyhe/kackle/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/adamyhe/kackle/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/adamyhe/kackle/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/adamyhe/kackle/releases/tag/v0.1.0
