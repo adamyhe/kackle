@@ -104,6 +104,14 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   fly, lines may have more than six columns, and a malformed line is named
   with its byte offset. Library callers passing `motif_beds` tables are
   unaffected.
+- **pandas is imported only by the DataFrame APIs** (`read_bed6`,
+  `kmer_resample`, `bed_from_starts`, `locate_motif*`,
+  `motif_beds_from_fasta`), not by the CLIs or their spawned workers, which
+  each spent about 0.17 s importing it (`import kackle.correction`: 0.36 s
+  instead of 0.53 s). `--out-bed6-prefix` writes its rows with a numba
+  formatter instead of `DataFrame.to_csv`, with byte-identical files: with
+  `-k TGG:0` on hg38 (107M rows) a run took 13–17 s instead of 170 s.
+  `read_chrom_sizes` parses the file directly and names a malformed line.
 - **Workers convert reads to counts in place** (`float_to_counts`): the
   float32 read buffer becomes the int32 counts, instead of a second array
   from `astype`. A default hg38 run at `-w 16` took 15.6–16.2 s instead of

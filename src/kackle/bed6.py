@@ -378,3 +378,63 @@ def _read(path, use_end, dtype, block_bytes):
             else:
                 out[chrom][strand] = np.concatenate(parts_k)
     return out
+
+
+@njit(cache=True)
+def _digits(v):
+    n = 1
+    while v >= 10:
+        v //= 10
+        n += 1
+    return n
+
+
+@njit(cache=True)
+def _write_int(out, i, v):
+    n = _digits(v)
+    for k in range(n - 1, -1, -1):
+        out[i + k] = 48 + v % 10
+        v //= 10
+    return i + n
+
+
+@njit(parallel=True, cache=True)
+def _format_rows(starts, length, prefix, suffix):
+    """``prefix start \\t start+length suffix`` per row, as bytes."""
+    n = len(starts)
+    sizes = np.empty(n + 1, np.int64)
+    sizes[0] = 0
+    for r in prange(n):
+        sizes[r + 1] = (len(prefix) + _digits(starts[r]) + 1
+                        + _digits(starts[r] + length) + len(suffix))
+    offsets = np.cumsum(sizes)
+    out = np.empty(offsets[-1], np.uint8)
+    for r in prange(n):
+        i = offsets[r]
+        out[i : i + len(prefix)] = prefix
+        i = _write_int(out, i + len(prefix), starts[r])
+        out[i] = TAB
+        i = _write_int(out, i + 1, starts[r] + length)
+        out[i : i + len(suffix)] = suffix
+    return out
+
+
+def bed6_bytes(chrom, motif, starts):
+    """BED6 lines for ``{strand: starts}`` (plus rows first), as one bytes object.
+
+    Rows are ``chrom, start, start + len(motif), MOTIF, 0, strand``: the same
+    text as writing :func:`kackle.motifs.bed_from_starts` with
+    ``to_csv(sep="\\t", header=False, index=False)``, without building a table.
+    """
+    motif = motif.upper()
+    chunks = []
+    for strand in ("+", "-"):
+        strand_starts = np.asarray(starts.get(strand, ()), dtype=np.int64)
+        if strand_starts.size == 0:
+            continue
+        if strand_starts.min() < 0:
+            raise ValueError("motif starts must be >= 0")
+        prefix = np.frombuffer(f"{chrom}\t".encode(), np.uint8)
+        suffix = np.frombuffer(f"\t{motif}\t0\t{strand}\n".encode(), np.uint8)
+        chunks.append(_format_rows(strand_starts, len(motif), prefix, suffix).tobytes())
+    return b"".join(chunks)

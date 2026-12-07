@@ -25,8 +25,8 @@ from itertools import combinations, product
 from typing import Literal
 
 import numpy as np
-import pandas as pd
 
+from kackle.bed6 import bed6_bytes
 from kackle.site_cache import CachedSitesMixin
 
 
@@ -137,6 +137,8 @@ def fasta_chrom_names(path):
 
 def _sort_bed(rows):
     """Return BED6 rows as a deterministically sorted DataFrame."""
+    import pandas as pd  # only the DataFrame APIs need pandas
+
     if not rows:
         return pd.DataFrame([], columns=BED6_COLUMNS)
     bed = pd.DataFrame(rows, columns=BED6_COLUMNS)
@@ -285,6 +287,8 @@ def locate_motif_starts(
 
 def bed_from_starts(chrom, motif, starts):
     """Build a sorted BED6 table from ``{strand: starts}`` (plus rows first)."""
+    import pandas as pd  # only the DataFrame APIs need pandas
+
     motif = motif.upper()
     parts = []
     for strand in STRANDS:
@@ -546,10 +550,11 @@ class FastaMotifSiteProvider(CachedSitesMixin):
         """Append this chromosome's sites to ``bed6_fnames`` once (no-op otherwise)."""
         if self.bed6_fnames is None or chrom in self._written_chroms:
             return
-        for bed, bed6_fname in zip(
-            self.beds_from_starts(chrom, spec_starts), self.bed6_fnames
+        for spec, starts, bed6_fname in zip(
+            self.motif_specs, spec_starts, self.bed6_fnames
         ):
-            bed.to_csv(bed6_fname, sep="\t", header=False, index=False, mode="a")
+            with open(bed6_fname, "ab") as fh:
+                fh.write(bed6_bytes(chrom, spec.motif, starts))
         self._written_chroms.add(chrom)
 
     def for_chrom(self, chrom):

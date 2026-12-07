@@ -769,3 +769,14 @@ def test_sorted_unique_matches_np_unique(values):
     assert got.dtype == want.dtype
     assert np.array_equal(got, want) and np.array_equal(got_counts, want_counts)
     assert np.array_equal(sorted_unique(values), want)
+
+
+def test_read_chrom_sizes(tmp_path):
+    from kackle.cli_common import read_chrom_sizes
+
+    sizes = tmp_path / "chrom.sizes"
+    sizes.write_text("chr1\t248956422\r\n\nchrUn_x\t100\textra\n")
+    assert read_chrom_sizes(sizes) == [("chr1", 248956422), ("chrUn_x", 100)]
+    sizes.write_text("chr1\t10\nchr2 20\n")
+    with pytest.raises(ValueError, match="line 2"):
+        read_chrom_sizes(sizes)
