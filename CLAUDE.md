@@ -18,14 +18,15 @@ Managed with `uv`:
 uv sync --all-groups        # install runtime + dev deps (pytest)
 uv run kackle --help
 uv run kackle-metaplot --help
+uv run kackle-scan --help
 uv run pytest               # full test suite
 uv run pytest tests/test_computation.py::test_correct_kmers_fused_kernel_only_updates_target_window  # single test
 uv run python -m compileall -q src/kackle tests benchmarks  # what CI runs before tests
 uv build                    # build wheel/sdist (matches CI's build step)
 ```
 
-Two console scripts are defined in `pyproject.toml`: `kackle` → `kackle.correction:run_correction`
-and `kackle-metaplot` → `kackle.plotting:run_metaplot`.
+Three console scripts are defined in `pyproject.toml`: `kackle` → `kackle.correction:run_correction`,
+`kackle-metaplot` → `kackle.plotting:run_metaplot`, and `kackle-scan` → `kackle.scan:run_scan`.
 
 ```bash
 # BED6 mode (precomputed motif sites)
@@ -72,7 +73,9 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   `resample_dirmult`, `resample_empirical`, `correct_kmers`, the base-only kernels
   `correct_artifact_bases` and `correct_adapter_sites`, `float_to_counts` (in-place float32 read
   buffer → int32 counts), the metaplot sum `track_window_sums`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
-  the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference)). No pandas, no file I/O, no Python
+  the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference), and the
+  `kackle-scan` kernels: `scan_site_codes`, `scan_site_counts`, `scan_nonzero`, plus 2-bit genome
+  packing with `pack_codes` / `unpack_codes` / `n_runs` / `revcomp_codes`). No pandas, no file I/O, no Python
   objects beyond NumPy arrays — these are `@njit` compiled and must stay numba-compatible.
   **Random draws are keyed, never from `np.random`**: the correction kernels take a `key`
   (`draw_key(seed, chrom, strand, pass)` in `correction.py`) and an `origin` (the vector's start
@@ -105,7 +108,22 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   `prepare_site_cache(chroms)`, which `correct_bigwigs` calls in the parent before planning
   chunks; uncached chromosomes are located as usual. The adapter provider caches match lengths,
   not tiers, so tiers and thresholds are free to change. Bump `FORMAT` whenever a matcher's
-  output or the stored layout changes, or old entries will be served.
+  output or the stored layout changes, or old entries will be served. `GenomeCache` (same
+  module) is `kackle-scan`'s 2-bit packed genome, keyed by the FASTA hash only (its own
+  `FORMAT`).
+- `scan.py` — `kackle-scan`. It ranks every k-mer by the signal at each offset around its sites
+  against a local background (20 to 50 bases from the artifact base). It also scores candidate
+  adapters (bundled in `kackle/data/`: fastp's list plus the nascent-RNA 3′ adapters) by
+  enrichment against exact match length. Leading Ns in a candidate shift its artifact base (a
+  junction UMI). Site detection gives each position its deepest node in one tree of every
+  k-mer and candidate prefix (`site_tree`), from the sequence alone. The scan then visits only
+  nonzero signal bases, scattering each into the sums of every site that reads it. Candidate
+  sums go to deepest nodes and are added up the tree afterwards (`up_the_tree`). bigWigs are
+  read piecewise into sparse arrays, both strands at once, a chromosome ahead
+  (`read_nonzero`, prefetch thread). `GenomeCache` (`--genome-cache`) keeps the genome 2-bit
+  packed, so cached runs skip the FASTA. The opposite-orientation k-mer table only mirrors the
+  same one, so only candidates are scored against the other strand's signal.
+  `tests/test_scan.py` checks every sum against a brute-force reference. Keep it exact.
 - `bed6.py` — `read_bed6_anchors`: parses a BED6 file (plain, `.gz`, `.bz2`, `.xz`) straight
   into `{chrom: {strand: anchors}}` with numba, in parallel blocks, without a pandas table
   (`start` for plus; `end`, or `start` for `kackle-metaplot`, for minus; file order kept, so

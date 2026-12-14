@@ -7,6 +7,19 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ## [Unreleased]
 
+### Added
+
+- `kackle-scan` (experimental) checks a track for mispriming artifacts and names the likely
+  adapter, for data whose adapter isn't known. It ranks every 5-mer by enrichment at the base
+  just before it, at offsets −8 to +8. It also scores a bundled list of candidate adapters by
+  enrichment against match length: fastp's known adapters plus the nascent-RNA protocols' 3′
+  adapters, with UMI variants. Extra candidates come from `-a FILE` or `--candidate SEQ`.
+  Outputs are k-mer and candidate tables, the raw sums, and a report with a heuristic call.
+  Only the nonzero signal bases are visited. The optional `--genome-cache DIR` keeps the
+  genome 2-bit packed (`GenomeCache` in `kackle.site_cache`, about 0.75 GB for hg38) so later
+  runs skip parsing the FASTA. A whole-genome hg38 scan takes about 30 s on 16 threads at
+  about 2 GB, or about 19 s with a warm cache.
+
 ## [0.4.0] - 2026-12-06
 
 Output differs from 0.3.0 in value, not in distribution: random draws are now
