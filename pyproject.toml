@@ -40,6 +40,7 @@ dev = ["pytest"]
 [project.scripts]
 kackle = "kackle.correction:run_correction"
 kackle-metaplot = "kackle.plotting:run_metaplot"
+kackle-scan = "kackle.scan:run_scan"
 
 [project.urls]
 Homepage = "https://github.com/adamyhe/kackle"

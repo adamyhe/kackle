@@ -260,3 +260,73 @@ class CachedSitesMixin:
             )
         for chrom in missing:
             cache.store(chrom, self._live_tables(chrom))
+
+
+class GenomeCache:
+    """On-disk 2-bit packed genome, for ``kackle-scan --genome-cache``.
+
+    ``kackle-scan`` detects sites from the whole sequence of every chromosome,
+    and parsing the FASTA costs far more than detecting them. So this caches
+    the sequence rather than the sites: per chromosome, the bases packed 4 to
+    a byte (:func:`kackle.computation.pack_codes`) plus the runs of
+    non-A/C/G/T bases (:func:`kackle.computation.n_runs`). That's about a
+    quarter byte per base (~0.75 GB for hg38), and it serves any candidate
+    list or k.
+
+    An entry is named by the FASTA's content hash (:func:`fasta_fingerprint`,
+    memoized under ``fasta/`` as for :class:`SiteCache`) and ``FORMAT``. Each
+    chromosome is written to a temporary directory and renamed into place, so
+    concurrent runs never see a partial one.
+    """
+
+    FORMAT = 1
+
+    def __init__(self, root, fasta_fname):
+        self.root = os.fspath(root)
+        fasta = fasta_fingerprint(fasta_fname, os.path.join(self.root, "fasta"))
+        key = {"format": self.FORMAT, "fasta": fasta, "kind": "genome2bit"}
+        digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:20]
+        self.path = os.path.join(self.root, f"genome2bit-{digest}")
+        self._meta = {**key, "fasta_fname": os.path.abspath(fasta_fname)}
+
+    def _chrom_dir(self, chrom):
+        return os.path.join(self.path, quote(chrom, safe=""))
+
+    def has(self, chrom):
+        return os.path.isfile(os.path.join(self._chrom_dir(chrom), "length"))
+
+    def load(self, chrom):
+        """``(packed, runs, length)`` read into memory, or ``None`` if not cached."""
+        d = self._chrom_dir(chrom)
+        try:
+            with open(os.path.join(d, "length")) as f:
+                length = int(f.read())
+        except OSError:
+            return None
+        return np.load(os.path.join(d, "packed.npy")), np.load(os.path.join(d, "runs.npy")), length
+
+    def store(self, chrom, codes):
+        """Write one chromosome's base codes; a no-op if another run got there first."""
+        from kackle.computation import n_runs, pack_codes
+
+        os.makedirs(self.path, exist_ok=True)
+        meta = os.path.join(self.path, "cache.json")
+        if not os.path.exists(meta):
+            fd, tmp = tempfile.mkstemp(dir=self.path, prefix=".cache.json.")
+            with os.fdopen(fd, "w") as f:
+                json.dump(self._meta, f, indent=1, sort_keys=True)
+            os.replace(tmp, meta)
+        tmp = tempfile.mkdtemp(dir=self.path, prefix=".tmp-")
+        try:
+            np.save(os.path.join(tmp, "packed.npy"), pack_codes(codes))
+            np.save(os.path.join(tmp, "runs.npy"), n_runs(codes))
+            # "length" last: its presence marks the chromosome complete.
+            with open(os.path.join(tmp, "length"), "w") as f:
+                f.write(str(codes.shape[0]))
+            try:
+                os.rename(tmp, self._chrom_dir(chrom))
+            except OSError:
+                if not self.has(chrom):
+                    raise
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
