@@ -74,7 +74,8 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   `correct_artifact_bases` and `correct_adapter_sites`, `float_to_counts` (in-place float32 read
   buffer → int32 counts), the metaplot sum `track_window_sums`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
   the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference), and the
-  `kackle-scan` kernels: `scan_site_codes`, `scan_site_counts`, `scan_nonzero`, plus 2-bit genome
+  `kackle-scan` kernels: `scan_site_codes`, `scan_site_counts`, `scan_nonzero`, `scan_profile`
+  (metaplot sums), plus 2-bit genome
   packing with `pack_codes` / `unpack_codes` / `n_runs` / `revcomp_codes`). No pandas, no file I/O, no Python
   objects beyond NumPy arrays — these are `@njit` compiled and must stay numba-compatible.
   **Random draws are keyed, never from `np.random`**: the correction kernels take a `key`
@@ -123,6 +124,9 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   (`read_nonzero`, prefetch thread). `GenomeCache` (`--genome-cache`) keeps the genome 2-bit
   packed, so cached runs skip the FASTA. The opposite-orientation k-mer table only mirrors the
   same one, so only candidates are scored against the other strand's signal.
+  Metaplots (`profile=True`, `--metaplots N`) sum ±`FLANK_OUT` around every candidate site
+  by deepest node in an extra pass (`scan_profile`), then go up the tree like the other sums.
+  The span equals the background window, so the site set doesn't change with it.
   `tests/test_scan.py` checks every sum against a brute-force reference. Keep it exact.
 - `bed6.py` — `read_bed6_anchors`: parses a BED6 file (plain, `.gz`, `.bz2`, `.xz`) straight
   into `{chrom: {strand: anchors}}` with numba, in parallel blocks, without a pandas table

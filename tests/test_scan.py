@@ -71,6 +71,7 @@ def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len):
     kart = np.zeros((n_kmer, offsets.size)); kbg = np.zeros(n_kmer); kn = np.zeros(n_kmer, np.int64)
     shape = (2, len(candidates), max_len + 1)
     cart, cbg, cn = np.zeros(shape), np.zeros(shape), np.zeros(shape, np.int64)
+    cprof = np.zeros(shape + (scan.PROFILE_OFFSETS.size,))
     cand_codes = [[ "ACGT".index(b) for b in c.prefix] for c in candidates]
     max_skip = max([c.skip for c in candidates] + [0])
     fa = open_fasta(fasta)
@@ -103,7 +104,8 @@ def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len):
                             cart[o, i, length] += sig[a]
                             cbg[o, i, length] += bg(a)
                             cn[o, i, length] += 1
-    return kart, kbg, kn, cart, cbg, cn
+                            cprof[o, i, length] += sig[a + scan.PROFILE_OFFSETS]
+    return kart, kbg, kn, cart, cbg, cn, cprof
 
 
 @pytest.mark.parametrize("read_piece", [0, 700])
@@ -122,13 +124,18 @@ def test_scan_matches_brute_force_and_genome_cache(tmp_path, read_piece):
         runs[label] = scan.scan_bigwigs(
             str(paths["+"]), str(paths["-"]), str(fasta), CHROMS, candidates, k=k,
             max_offset=max_offset, max_len=max_len, genome_cache_dir=cache_dir, read_piece=read_piece,
+            profile=label != "live",
         )
     assert runs["cold"].timings["genome cache hits"] == 0
     assert runs["warm"].timings["genome cache hits"] == len(CHROMS)
-    names = ("kmer_signal", "kmer_background", "kmer_sites", "cand_signal", "cand_background", "cand_sites")
-    for got in runs.values():
+    names = ("kmer_signal", "kmer_background", "kmer_sites", "cand_signal", "cand_background", "cand_sites",
+             "cand_profile")
+    assert runs["live"].cand_profile is None
+    for label, got in runs.items():
         for name, want in zip(names, expected):
-            np.testing.assert_allclose(getattr(got, name), want, rtol=1e-9, atol=1e-9, err_msg=name)
+            if got.cand_profile is None and name == "cand_profile":
+                continue
+            np.testing.assert_allclose(getattr(got, name), want, rtol=1e-9, atol=1e-9, err_msg=f"{label} {name}")
     assert expected[5].sum() > 1000 and expected[0].sum() > 0  # the test exercises real sites
 
 
@@ -190,6 +197,17 @@ def test_cli_names_a_planted_adapter(tmp_path, capsys):
     assert (tmp_path / "out.kmers.tsv").read_text().splitlines()[1].startswith("TGGAA\t")
     top = (tmp_path / "out.candidates.tsv").read_text().splitlines()[1].split("\t")
     assert top[0].startswith("TGGAATTCTCGG") and top[1] == "same"
+    # Metaplots: the spike at the artifact base grows with match length.
+    assert all((tmp_path / f"out.metaplot.{r}.png").stat().st_size > 0 for r in (1, 2, 3))
+    assert not (tmp_path / "out.metaplot.4.png").exists()
+    mean = {}
+    for line in (tmp_path / "out.metaplot.tsv").read_text().splitlines()[1:]:
+        rank, cand, orient, cls, n_sites, off, m = line.split("\t")
+        if rank == "1" and orient == "same":
+            assert cand.startswith("TGGAATTCTCGG")
+            mean[cls, int(off)] = float(m)
+    spike = [mean[cls, 0] / mean[cls, 30] for cls in ("3", "4", "5", "6-7", ">=8")]
+    assert spike[0] < 2 < spike[1] and spike == sorted(spike) and spike[-1] > 100
 
 
 def test_cli_reports_nothing_on_clean_signal(tmp_path, capsys):
@@ -199,9 +217,10 @@ def test_cli_reports_nothing_on_clean_signal(tmp_path, capsys):
     (tmp_path / "chrom.sizes").write_text("chr1\t150000\n")
     scan.run_scan([
         "-i", str(paths["+"]), "-I", str(paths["-"]), "-f", str(fasta), "-c", str(tmp_path / "chrom.sizes"),
-        "-o", str(tmp_path / "out"), "--min-sites", "20", "--numba-threads", "2",
+        "-o", str(tmp_path / "out"), "--min-sites", "20", "--numba-threads", "2", "--metaplots", "0",
     ])
     assert "No candidate looks like an artifact source" in capsys.readouterr().out
+    assert not list(tmp_path.glob("out.metaplot*"))
 
 
 def test_scan_cli_does_not_import_pandas():

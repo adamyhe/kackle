@@ -945,3 +945,29 @@ def scan_nonzero(
                     if lo <= p < hi and site[p] != none:
                         dbg[b, s, site[p]] += w
     return kart, kbg, dart, dbg
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def scan_profile(nz, vals, n, reverse, site, lo, hi, skips, prof_offsets, n_nodes, none, n_blocks):
+    """Signal around candidate sites, by each site's deepest node (``kackle-scan`` metaplots).
+
+    Same conventions as :func:`scan_nonzero`. Base ``q`` is at offset ``e``
+    from the artifact base of site ``q + 1 + skip - e``, for each ``e`` in
+    ``prof_offsets``. Returns per-block sums ``(n_blocks, n_skip, n_offsets,
+    n_nodes)``; the caller adds them up the tree.
+    """
+    n_off = prof_offsets.shape[0]
+    n_skip = skips.shape[0]
+    prof = np.zeros((n_blocks, n_skip, n_off, n_nodes))
+    m = nz.shape[0]
+    step = (m + n_blocks - 1) // n_blocks
+    for b in prange(n_blocks):
+        for i in range(b * step, min(m, (b + 1) * step)):
+            v = vals[i]
+            q = n - 1 - nz[i] if reverse else nz[i]
+            for s in range(n_skip):
+                for j in range(n_off):
+                    p = q + 1 + skips[s] - prof_offsets[j]
+                    if lo <= p < hi and site[p] != none:
+                        prof[b, s, j, site[p]] += v
+    return prof

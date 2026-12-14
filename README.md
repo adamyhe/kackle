@@ -187,6 +187,11 @@ Outputs:
 - `PREFIX.kmers.tsv`
 - `PREFIX.candidates.tsv`, with ratio and site count by match length
 - `PREFIX.sums.npz`, the raw sums
+- `PREFIX.metaplot.1.png` … (`--metaplots N`, default 3; `0` turns them off): mean signal
+  ±50 bases around the top distinct candidates' sites, one line per exact match length
+  (3, 4, 5, 6–7, ≥ 8), on the same and the opposite strand. Values are in
+  `PREFIX.metaplot.tsv`. A mispriming adapter shows a spike at the artifact base that grows
+  with each matched base.
 - a report on stdout
 
 Candidates are also scored against the other strand's signal (`opposite`), which catches
