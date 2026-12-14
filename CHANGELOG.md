@@ -15,6 +15,8 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   enrichment against match length: fastp's known adapters plus the nascent-RNA protocols' 3′
   adapters, with UMI variants. Extra candidates come from `-a FILE` or `--candidate SEQ`.
   Outputs are k-mer and candidate tables, the raw sums, and a report with a heuristic call.
+  It also draws metaplots of signal around the top candidates' sites, one line per match
+  length (`--metaplots N`, default 3).
   Only the nonzero signal bases are visited. The optional `--genome-cache DIR` keeps the
   genome 2-bit packed (`GenomeCache` in `kackle.site_cache`, about 0.75 GB for hg38) so later
   runs skip parsing the FASTA. A whole-genome hg38 scan takes about 30 s on 16 threads at

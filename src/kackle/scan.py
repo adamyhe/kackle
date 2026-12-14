@@ -51,6 +51,7 @@ from kackle.cli_common import KackleArgumentFormatter, intersect_ordered, read_c
 from kackle.computation import (
     revcomp_codes,
     scan_nonzero,
+    scan_profile,
     scan_site_codes,
     scan_site_counts,
     unpack_codes,
@@ -64,6 +65,11 @@ BG_OFFSETS = np.concatenate(
     [np.arange(-FLANK_OUT, -FLANK_IN + 1), np.arange(FLANK_IN, FLANK_OUT + 1)]
 ).astype(np.int64)
 MARGIN = FLANK_OUT + 2
+#: Metaplot offsets around the artifact base (the scan's whole view, so the site
+#: set is unchanged) and the exact-match-length classes drawn, ``(lo, hi)``
+#: inclusive, ``None`` = to the end of the prefix.
+PROFILE_OFFSETS = np.arange(-FLANK_OUT, FLANK_OUT + 1, dtype=np.int64)
+METAPLOT_CLASSES = ((3, 3), (4, 4), (5, 5), (6, 7), (8, None))
 #: Bundled candidate lists (``kackle/data``).
 DEFAULT_CANDIDATE_FILES = ("fastp_adapters.tsv", "nascent_adapters.tsv")
 #: Heuristic call: the top candidate's k-mer z, and its ratio over sites
@@ -268,6 +274,9 @@ class ScanResult:
     cand_background: np.ndarray
     cand_sites: np.ndarray
     timings: dict = field(default_factory=dict)
+    #: With ``profile=True``: ``(2, n_candidates, max_len + 1, len(PROFILE_OFFSETS))``,
+    #: summed signal at each offset from the artifact base, by exact matching length.
+    cand_profile: np.ndarray = None
 
 
 def scan_bigwigs(
@@ -283,8 +292,14 @@ def scan_bigwigs(
     read_piece=1 << 24,
     read_jobs=2,
     verbose=False,
+    profile=False,
 ):
-    """Scan a strand pair over ``chroms`` (``[(chrom, size)]``); returns a :class:`ScanResult`."""
+    """Scan a strand pair over ``chroms`` (``[(chrom, size)]``); returns a :class:`ScanResult`.
+
+    ``profile`` also sums the signal at every offset in ``PROFILE_OFFSETS``
+    around each candidate site, for metaplots (one more pass over the nonzero
+    bases per strand pair).
+    """
     from numba import get_num_threads
 
     offsets = np.arange(-max_offset, max_offset + 1, dtype=np.int64)
@@ -302,6 +317,9 @@ def scan_bigwigs(
     dart = np.zeros((2, tree.skips.size, n_nodes))
     dbg = np.zeros_like(dart)
     dn = np.zeros(n_nodes, np.int64)
+    # Profiles get one block per thread: they are PROFILE_OFFSETS times wider.
+    dprof = np.zeros((2, tree.skips.size, PROFILE_OFFSETS.size, n_nodes)) if profile else None
+    n_prof_blocks = get_num_threads()
     # Main-thread stages; reads run a chromosome ahead and are timed separately.
     clock = dict.fromkeys(("waiting for reads", "site detection", "genome cache write", "scan"), 0.0)
     io_clock = {"genome read": 0.0, "bigWig read": 0.0}
@@ -379,6 +397,11 @@ def scan_bigwigs(
                         kbg += res[1].sum(0)
                     dart[o] += res[2].sum(0)
                     dbg[o] += res[3].sum(0)
+                    if profile:
+                        dprof[o] += scan_profile(
+                            nz, vals, n, s == "-", sites[s], lo, hi, tree.skips, PROFILE_OFFSETS,
+                            n_nodes, none, n_prof_blocks,
+                        ).sum(0)
             clock["scan"] += time.time() - t
             del tracks, sites
             if verbose:
@@ -390,6 +413,8 @@ def scan_bigwigs(
     up_art, up_bg, up_n = up_the_tree(dart, tree.parent), up_the_tree(dbg, tree.parent), up_the_tree(dn, tree.parent)
     shape = (2, len(candidates), max_len + 1)
     cart, cbg, cn = np.zeros(shape), np.zeros(shape), np.zeros(shape, np.int64)
+    up_prof = up_the_tree(dprof, tree.parent) if profile else None
+    cprof = np.zeros(shape + (PROFILE_OFFSETS.size,)) if profile else None
     for i, path in enumerate(tree.paths):
         si = tree.skip_index[i]
         for li, node in enumerate(path):
@@ -398,6 +423,9 @@ def scan_bigwigs(
                 cart[o, i, li + 3] = up_art[o, si, node] - (up_art[o, si, nxt_node] if nxt_node is not None else 0)
                 cbg[o, i, li + 3] = up_bg[o, si, node] - (up_bg[o, si, nxt_node] if nxt_node is not None else 0)
                 cn[o, i, li + 3] = up_n[node] - (up_n[nxt_node] if nxt_node is not None else 0)
+                if profile:
+                    cprof[o, i, li + 3] = up_prof[o, si, :, node] - (
+                        up_prof[o, si, :, nxt_node] if nxt_node is not None else 0)
     # k-mer site counts: the subtree count of each depth-k node.
     is_kmer_node = (tree.node_kmer >= 0) & ((tree.parent < 0) | (tree.node_kmer[tree.parent] < 0))
     kn = np.zeros(n_kmer, np.int64)
@@ -408,7 +436,7 @@ def scan_bigwigs(
     return ScanResult(
         k=k, offsets=offsets, candidates=list(candidates), chroms=names,
         kmer_signal=kart, kmer_background=kbg, kmer_sites=kn,
-        cand_signal=cart, cand_background=cbg, cand_sites=cn, timings=timings,
+        cand_signal=cart, cand_background=cbg, cand_sites=cn, timings=timings, cand_profile=cprof,
     )
 
 
@@ -489,8 +517,131 @@ def _fmt(v):
     return str(v)
 
 
-def write_reports(result, out_prefix, min_sites=1000, max_len=None):
-    """Write ``PREFIX.kmers.tsv`` / ``PREFIX.candidates.tsv`` / ``PREFIX.sums.npz``; return the report text."""
+def distinct_top(rows, n):
+    """The first ``n`` rows, merging runs that score the same; ``[(row, n_merged)]``.
+
+    Such candidates differ only past where any site matches (e.g. index primers).
+    """
+    shown = []
+    for r in rows:
+        key = (r["orientation"], r["kmer"], round(float(np.nan_to_num(r["ratio_ge5"])), 6),
+               round(float(np.nan_to_num(r["ratio_ge8"])), 6))
+        if shown and shown[-1][0] == key:
+            shown[-1][2] += 1
+        elif len(shown) < n:
+            shown.append([key, r, 0])
+        else:
+            break
+    return [(r, similar) for _, r, similar in shown]
+
+
+def metaplot_classes(prefix_len):
+    """``METAPLOT_CLASSES`` clipped to a prefix: ``[(lo, hi, label)]``, hi inclusive."""
+    out = []
+    for lo, hi in METAPLOT_CLASSES:
+        if lo > prefix_len:
+            break
+        hi = prefix_len if hi is None else min(hi, prefix_len)
+        label = f"{lo}" if lo == hi else (f">={lo}" if hi == prefix_len else f"{lo}-{hi}")
+        out.append((lo, hi, label))
+    return out
+
+
+def metaplot_profiles(result, index):
+    """Mean signal per site around one candidate's sites: ``{orientation: [(label, n_sites, mean)]}``."""
+    cand = result.candidates[index]
+    out = {}
+    for o, orient in enumerate(("same", "opposite")):
+        lines = []
+        for lo, hi, label in metaplot_classes(len(cand.prefix)):
+            n_sites = int(result.cand_sites[o, index, lo:hi + 1].sum())
+            total = result.cand_profile[o, index, lo:hi + 1].sum(0)
+            lines.append((label, n_sites, total / n_sites if n_sites else np.full(total.shape, np.nan)))
+        out[orient] = lines
+    return out
+
+
+#: Ordinal blue ramp (light to dark = shorter to longer matches).
+_METAPLOT_COLORS = ("#84b9f3", "#519ced", "#257de0", "#1b64be", "#0e3d7e")
+#: Match-length classes with fewer sites are left off the plots (still in the TSV).
+METAPLOT_MIN_SITES = 10
+
+
+def write_metaplot_png(result, index, out_fname):
+    """Two panels (signal on the same / opposite strand) around one candidate's sites."""
+    import matplotlib
+
+    matplotlib.use("Agg", force=True)
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import FuncFormatter, NullFormatter
+
+    cand = result.candidates[index]
+    x = PROFILE_OFFSETS
+    profiles = metaplot_profiles(result, index)
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4), sharey=True, constrained_layout=True)
+    for ax, orient in zip(axes, ("same", "opposite")):
+        drawn = False
+        for color, (label, n_sites, mean) in zip(_METAPLOT_COLORS, profiles[orient]):
+            if n_sites < METAPLOT_MIN_SITES:
+                continue
+            y = np.where(mean > 0, mean, np.nan)
+            ax.plot(x, y, color=color, linewidth=2, label=f"{label} bases ({n_sites:,} sites)")
+            drawn = True
+        ax.axvline(0, color="0.4", linestyle="--", linewidth=1)
+        if cand.skip:
+            ax.axvspan(0.5, cand.skip + 0.5, color="0.9", zorder=0, label=f"{cand.skip}-base UMI")
+        if drawn:
+            ax.set_yscale("log")
+            ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}"))
+            ax.yaxis.set_minor_formatter(NullFormatter())
+            if orient == "same":
+                ax.legend(frameon=False, fontsize=8, title="Exact match", title_fontsize=8)
+        else:
+            ax.text(0.5, 0.5, f"No length class with {METAPLOT_MIN_SITES}+ sites",
+                    ha="center", va="center", transform=ax.transAxes)
+        ax.set_title(f"Signal on the {orient} strand", fontsize=10)
+        ax.set_xlabel("Position relative to the artifact base (bp)")
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", color="0.92", linewidth=0.8)
+        ax.set_axisbelow(True)
+    axes[0].set_ylabel("Mean signal per site")
+    names = cand.names
+    fig.suptitle(f"{cand.label}: {names[0]}" + (f" (+{len(names) - 1} more)" if len(names) > 1 else ""),
+                 fontsize=11)
+    fig.savefig(out_fname, dpi=150)
+    plt.close(fig)
+    return out_fname
+
+
+def write_metaplots(result, rows, out_prefix, n_plots=3):
+    """``PREFIX.metaplot.tsv`` and ``PREFIX.metaplot.<rank>.png`` for the top distinct candidates."""
+    index = {id(c): i for i, c in enumerate(result.candidates)}
+    picked = []
+    for r, _ in distinct_top(rows, len(rows)):
+        i = index[id(r["candidate"])]
+        if i not in picked:
+            picked.append(i)
+        if len(picked) == n_plots:
+            break
+    pngs = []
+    with open(f"{out_prefix}.metaplot.tsv", "w") as h:
+        h.write("rank\tcandidate\torientation\tmatch_length\tn_sites\toffset\tmean_signal\n")
+        for rank, i in enumerate(picked, start=1):
+            label = result.candidates[i].label
+            for orient, lines in metaplot_profiles(result, i).items():
+                for cls, n_sites, mean in lines:
+                    for off, m in zip(PROFILE_OFFSETS, mean):
+                        h.write(f"{rank}\t{label}\t{orient}\t{cls}\t{n_sites}\t{off}\t{_fmt(m)}\n")
+            pngs.append(write_metaplot_png(result, i, f"{out_prefix}.metaplot.{rank}.png"))
+    return pngs
+
+
+def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=3):
+    """Write ``PREFIX.kmers.tsv`` / ``PREFIX.candidates.tsv`` / ``PREFIX.sums.npz``; return the report text.
+
+    With ``result.cand_profile``, also metaplots of the top ``n_metaplots``
+    distinct candidates (:func:`write_metaplots`).
+    """
     k, offsets = result.k, result.offsets
     max_len = max_len or result.cand_signal.shape[2] - 1
     ratio, z = kmer_table(result, min_sites)
@@ -527,6 +678,8 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None):
         kmer_signal=result.kmer_signal, kmer_background=result.kmer_background, kmer_sites=result.kmer_sites,
         cand_signal=result.cand_signal, cand_background=result.cand_background, cand_sites=result.cand_sites,
         candidates=np.array([c.label for c in result.candidates]),
+        **({} if result.cand_profile is None else
+           dict(cand_profile=result.cand_profile, profile_offsets=PROFILE_OFFSETS)),
     )
 
     lines = [f"Scanned {len(result.chroms)} chromosomes, {len(result.candidates)} candidate sequences."]
@@ -550,17 +703,7 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None):
     lines.append("")
     lines.append("Top candidates (5' k-mer at the artifact base; ratio at sites matching >= 5 / >= 8 bases;")
     lines.append("candidates with the same scores, which differ only past where any site matches, are merged):")
-    shown = []
-    for r in rows:
-        key = (r["orientation"], r["kmer"], round(float(np.nan_to_num(r["ratio_ge5"])), 6),
-               round(float(np.nan_to_num(r["ratio_ge8"])), 6))
-        if shown and shown[-1][0] == key:
-            shown[-1][2] += 1
-        elif len(shown) < 8:
-            shown.append([key, r, 0])
-        else:
-            break
-    for _, r, similar in shown:
+    for r, similar in distinct_top(rows, 8):
         names = r["candidate"].names
         more = len(names) - 1 + similar
         lines.append(
@@ -568,6 +711,11 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None):
             f"  >=5:{r['ratio_ge5']:>8.1f}  >=8:{r['ratio_ge8']:>8.1f}  {names[0]}"
             + (f" (+{more} more)" if more else "")
         )
+    if result.cand_profile is not None and n_metaplots:
+        pngs = write_metaplots(result, rows, out_prefix, n_metaplots)
+        lines.append("")
+        lines.append(f"Metaplots of the top {len(pngs)} candidates: " + ", ".join(pngs)
+                     + f" (values in {out_prefix}.metaplot.tsv).")
     return "\n".join(lines) + "\n"
 
 
@@ -584,8 +732,10 @@ def parse_args(argv=None):
 
             Writes PREFIX.kmers.tsv (every k-mer's enrichment at the artifact base and at its
             best offset), PREFIX.candidates.tsv (candidates ranked, with ratio by matching
-            length), PREFIX.sums.npz (raw sums) and prints a report. A causal adapter's ratio
-            keeps rising with matching length; a chance k-mer hit doesn't. If one is found,
+            length), PREFIX.sums.npz (raw sums), PREFIX.metaplot.<rank>.png and
+            PREFIX.metaplot.tsv (signal around the top candidates' sites, by match length)
+            and prints a report. A causal adapter's spike keeps rising with matching length;
+            a chance k-mer hit doesn't. If one is found,
             correct with: kackle ... -f genome.fa --adapter SEQ (FASTA mode).
             """
         ),
@@ -608,6 +758,9 @@ def parse_args(argv=None):
     parser.add_argument("-D", "--max-offset", type=int, default=8, help="Offsets -D..D around each k-mer.")
     parser.add_argument("--max-len", type=int, default=16, help="Candidate prefix length profiled.")
     parser.add_argument("--min-sites", type=int, default=1000, help="k-mers with fewer sites get no z.")
+    parser.add_argument("--metaplots", type=int, default=3, metavar="N",
+                        help="Metaplots of signal around the top N distinct candidates' sites, by match "
+                             "length (0 = none, which skips their extra pass over the signal).")
     parser.add_argument("--chroms", metavar="LIST", help="Comma-separated chromosome subset (default: all but chrM).")
     parser.add_argument("--genome-cache", metavar="DIR",
                         help="Optional: cache the genome 2-bit packed here (~0.75 GB for hg38; any candidates).")
@@ -646,13 +799,13 @@ def run_scan(argv=None):
         args.in_pl_bw, args.in_mn_bw, args.fasta, chroms, candidates,
         k=args.kmer, max_offset=args.max_offset, max_len=args.max_len,
         genome_cache_dir=args.genome_cache, read_piece=args.read_piece, read_jobs=args.read_jobs,
-        verbose=args.verbose,
+        verbose=args.verbose, profile=args.metaplots > 0,
     )
     if args.verbose:
         print("Time by stage: " + ", ".join(
             f"{key}: {v:.1f}s" if isinstance(v, float) else f"{key}: {v}" for key, v in result.timings.items()
         ), file=sys.stderr)
-    sys.stdout.write(write_reports(result, args.out_prefix, args.min_sites, args.max_len))
+    sys.stdout.write(write_reports(result, args.out_prefix, args.min_sites, args.max_len, args.metaplots))
 
 
 if __name__ == "__main__":
