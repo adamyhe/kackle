@@ -1,0 +1,11 @@
+# 3' adapters/linkers of nascent-RNA protocols, as ligated to the RNA 3' end (RNA sense, DNA letters).
+# Leading Ns are a junction UMI: they move the expected spike that many bases upstream.
+# Columns: sequence<TAB>name. Sources: Mahat 2016 Nat Protoc (doi:10.1038/nprot.2016.086); qPRO-seq Judd 2020
+# (doi:10.1101/2020.05.18.102277; UMI layout inferred, oligos not verified); NET-seq Churchman & Weissman 2011
+# and Mayer 2015 (linker recalled, not re-verified).
+TGGAATTCTCGGGTGCCAAGG	TruSeq small RNA RA3 (PRO-cap, leChRO-seq, mNET-seq, PE R2 = RNA 3' end)
+NNNNNNTGGAATTCTCGGGTGCCAAGG	RA3 with 6N junction UMI (hypothetical)
+GATCGTCGGACTGTAGAACTCTGAAC	PRO-seq VRA3 (Mahat 2016; ChRO-seq)
+NNNNNNGATCGTCGGACTGTAGAACTCTGAAC	PRO-seq VRA3 with 6N junction UMI (qPRO-seq/PRO-seq 2.0, inferred)
+CTGTAGGCACCATCAAT	NET-seq 3' DNA linker (yeast NET-seq; miRNA cloning linker 1)
+NNNNNNCTGTAGGCACCATCAAT	NET-seq linker with 6N UMI (human NET-seq, Mayer 2015)

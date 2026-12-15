@@ -154,6 +154,55 @@ kackle -i plus.bw -I minus.bw -f genome.fa -o out.plus.bw -O out.minus.bw -c chr
 `--resample window`. It assumes 3'-end tracks where the read end sits just
 before the look-alike in RNA orientation.
 
+### Finding the adapter (`kackle-scan`, experimental)
+
+When you don't know a library's adapter, or whether it has mispriming artifacts at all,
+`kackle-scan` checks the track for them and names the likely source:
+
+```bash
+kackle-scan -i plus.bw -I minus.bw -f genome.fa -c chrom.sizes -o sample
+```
+
+It measures two things, both as signal at a site's artifact base (the base just before it)
+relative to the mean 20 to 50 bases away on both sides:
+
+- **Every 5-mer** (`-k`), at offsets −8 to +8, with no candidate list needed. A mispriming
+  adapter's 5′ 5-mer stands far out at offset −1. It's ranked by a robust z against all 5-mers.
+- **Candidate adapters**, split by how many bases of each one the genome matches. The bundled
+  candidates are fastp's known adapters and the 3′ adapters of the nascent-RNA protocols, each
+  forward and reverse-complemented. Add more with `-a FILE` (`sequence<TAB>name`) or
+  `--candidate SEQ[=NAME]`. Leading `N`s mark a junction UMI. A causal adapter's enrichment
+  keeps rising with match length. A chance 5-mer hit falls away.
+
+The report names the likely source if its 5′ 5-mer has z ≥ 6, its enrichment is at least 5×
+at sites matching ≥ 5 bases, and it doesn't fall from 5 to 8 bases. If it names one, correct
+with `kackle ... -f genome.fa --adapter SEQ`.
+
+On six CD4 T-cell PRO-seq samples it named the TruSeq small-RNA 3′ adapter
+(`TGGAATTCTCGG…`): 99–148× at TGGAA (z 13–15) and 530–835× at sites matching ≥ 8 bases.
+No other candidate had z above 4.5. After kackle's correction, the same candidate fell to
+1.7×.
+
+Outputs:
+- `PREFIX.kmers.tsv`
+- `PREFIX.candidates.tsv`, with ratio and site count by match length
+- `PREFIX.sums.npz`, the raw sums
+- `PREFIX.metaplot.1.png` … (`--metaplots N`, default 3; `0` turns them off): mean signal
+  ±50 bases around the top distinct candidates' sites, one line per exact match length
+  (3, 4, 5, 6–7, ≥ 8), on the same and the opposite strand. Values are in
+  `PREFIX.metaplot.tsv`. A mispriming adapter shows a spike at the artifact base that grows
+  with each matched base.
+- a report on stdout
+
+Candidates are also scored against the other strand's signal (`opposite`), which catches
+swapped strand labels.
+
+A whole-genome hg38 scan takes about 30 s on 16 threads at about 2 GB. Only the nonzero
+signal bases are visited, and bigWigs are read sparsely, both strands at once, one chromosome
+ahead. With `--genome-cache DIR` (optional) the genome is kept 2-bit packed, about 0.75 GB
+for hg38. That skips the FASTA parse and brings later runs down to about 19 s. One cache
+serves any candidate list.
+
 ### Metaplots
 
 Generate before/after metaplots centered on motif starts:

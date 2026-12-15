@@ -766,3 +766,208 @@ def float_to_counts(values, counts, absolute):
         if absolute and x < 0:
             x = -x
         counts[i] = np.int32(x)
+
+
+# --- kackle-scan: adapter look-alike enrichment (see kackle.scan) --------------------
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def pack_codes(codes):
+    """Base codes (0..3, 4 = not A/C/G/T) -> 2-bit packed bytes, 4 bases a byte (4 -> 0).
+
+    The non-A/C/G/T bases are kept separately, as :func:`n_runs`.
+    """
+    n = codes.shape[0]
+    packed = np.zeros((n + 3) // 4, np.uint8)
+    for j in prange(packed.shape[0]):
+        byte = 0
+        for r in range(4):
+            i = 4 * j + r
+            if i < n and codes[i] < 4:
+                byte |= codes[i] << (2 * r)
+        packed[j] = byte
+    return packed
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def unpack_codes(packed, runs, out):
+    """Inverse of :func:`pack_codes`: fill ``out`` (its length is the base count).
+
+    ``runs`` is an ``(m, 2)`` array of ``[start, end)`` runs of non-A/C/G/T
+    bases, which come back as 4.
+    """
+    n = out.shape[0]
+    for j in prange(packed.shape[0]):
+        byte = packed[j]
+        for r in range(4):
+            i = 4 * j + r
+            if i < n:
+                out[i] = (byte >> (2 * r)) & 3
+    for t in prange(runs.shape[0]):
+        for i in range(runs[t, 0], runs[t, 1]):
+            out[i] = 4
+
+
+@njit(nogil=True, cache=True)
+def n_runs(codes):
+    """``[start, end)`` runs of non-A/C/G/T bases (code 4), as an ``(m, 2)`` int64 array."""
+    n = codes.shape[0]
+    m = 0
+    for i in range(n):
+        if codes[i] == 4 and (i == 0 or codes[i - 1] != 4):
+            m += 1
+    runs = np.empty((m, 2), np.int64)
+    t = -1
+    for i in range(n):
+        if codes[i] == 4:
+            if i == 0 or codes[i - 1] != 4:
+                t += 1
+                runs[t, 0] = i
+            runs[t, 1] = i + 1
+    return runs
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def revcomp_codes(codes, out):
+    """Reverse complement of base codes into ``out`` (4 stays 4)."""
+    n = codes.shape[0]
+    for i in prange(n):
+        c = codes[n - 1 - i]
+        out[i] = 3 - c if c < 4 else 4
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_site_codes(codes, child, start3, max_len, out, none):
+    """Site detection for ``kackle-scan``: ``out[p]`` = deepest tree node matched at p.
+
+    The tree (``kackle.scan.site_tree``) holds every string of length 3..k and
+    every candidate prefix. The walk starts at the node of the 3-mer at p and
+    follows the sequence while the tree has a child for the next base, for at
+    most ``max_len`` bases; ``out[p]`` is ``none`` if the 3-mer isn't all
+    A/C/G/T. The node's depth-k ancestor is the k-mer at p and its candidate
+    prefix ancestors are the candidates matching there, so a scan needs only
+    this array.
+    """
+    n = codes.shape[0]
+    for p in prange(n):
+        out[p] = none
+        if p + 2 >= n:
+            continue
+        c0, c1, c2 = codes[p], codes[p + 1], codes[p + 2]
+        if c0 >= 4 or c1 >= 4 or c2 >= 4:
+            continue
+        node = start3[c0 * 16 + c1 * 4 + c2]
+        depth = 3
+        while depth < max_len and p + depth < n:
+            c = codes[p + depth]
+            if c >= 4 or child[node, c] < 0:
+                break
+            node = child[node, c]
+            depth += 1
+        out[p] = node
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_site_counts(site, lo, hi, n_nodes, none, n_blocks):
+    """Sites in ``[lo, hi)`` by deepest node, as per-block counts ``(n_blocks, n_nodes)``."""
+    counts = np.zeros((n_blocks, n_nodes), np.int64)
+    step = (hi - lo + n_blocks - 1) // n_blocks
+    for b in prange(n_blocks):
+        for p in range(lo + b * step, min(hi, lo + (b + 1) * step)):
+            node = site[p]
+            if node != none:
+                counts[b, node] += 1
+    return counts
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_nonzero(
+    nz, vals, n, reverse, site, node_kmer, lo, hi, offsets, skips, bg_offsets,
+    n_kmer, n_nodes, none, n_blocks, do_kmers,
+):
+    """Scatter each nonzero signal base into the sums of every site that reads it.
+
+    ``nz`` holds the genome (forward) positions of a strand's nonzero bases
+    and ``vals`` their absolute values. With ``reverse`` the sequence is the
+    reverse complement, so a base's oriented position is ``n - 1 - g``. Only
+    sites ``p`` in ``[lo, hi)`` count. A site's artifact base is ``p - 1``
+    (``p - 1 - skip`` for a candidate with ``skip`` leading Ns), and its
+    background is the mean over ``artifact base + bg_offsets``.
+
+    Base ``q`` is therefore
+
+    - the signal at offset ``d`` of the k-mer site ``q - d``, for each of ``offsets``;
+    - the artifact base of candidate site ``q + 1 + skip``;
+    - part of the background of sites ``q + 1 + skip - e``, for each ``e`` in
+      ``bg_offsets`` (symmetric, so the sign doesn't matter).
+
+    ``site`` holds :func:`scan_site_codes` nodes and ``node_kmer`` maps a node
+    to its k-mer (-1 above depth k). Candidate sums go to each site's deepest
+    node, per skip; the caller adds them up the tree. ``do_kmers`` False skips
+    the k-mer table. Returns per-block sums: k-mer x offset signal, k-mer
+    background, and node x skip signal and background.
+    """
+    n_off = offsets.shape[0]
+    n_skip = skips.shape[0]
+    n_bg = bg_offsets.shape[0]
+    width = float(n_bg)
+    kart = np.zeros((n_blocks, n_kmer, n_off))
+    kbg = np.zeros((n_blocks, n_kmer))
+    dart = np.zeros((n_blocks, n_skip, n_nodes))
+    dbg = np.zeros((n_blocks, n_skip, n_nodes))
+    m = nz.shape[0]
+    step = (m + n_blocks - 1) // n_blocks
+    for b in prange(n_blocks):
+        for i in range(b * step, min(m, (b + 1) * step)):
+            g = nz[i]
+            v = vals[i]
+            q = n - 1 - g if reverse else g
+            w = v / width
+            if do_kmers:
+                for j in range(n_off):
+                    p = q - offsets[j]
+                    if lo <= p < hi and site[p] != none:
+                        c = node_kmer[site[p]]
+                        if c >= 0:
+                            kart[b, c, j] += v
+                for e in range(n_bg):
+                    p = q + 1 + bg_offsets[e]
+                    if lo <= p < hi and site[p] != none:
+                        c = node_kmer[site[p]]
+                        if c >= 0:
+                            kbg[b, c] += w
+            for s in range(n_skip):
+                p = q + 1 + skips[s]
+                if lo <= p < hi and site[p] != none:
+                    dart[b, s, site[p]] += v
+                for e in range(n_bg):
+                    p = q + 1 + skips[s] + bg_offsets[e]
+                    if lo <= p < hi and site[p] != none:
+                        dbg[b, s, site[p]] += w
+    return kart, kbg, dart, dbg
+
+
+@njit(parallel=True, cache=True, nogil=True)
+def scan_profile(nz, vals, n, reverse, site, lo, hi, skips, prof_offsets, n_nodes, none, n_blocks):
+    """Signal around candidate sites, by each site's deepest node (``kackle-scan`` metaplots).
+
+    Same conventions as :func:`scan_nonzero`. Base ``q`` is at offset ``e``
+    from the artifact base of site ``q + 1 + skip - e``, for each ``e`` in
+    ``prof_offsets``. Returns per-block sums ``(n_blocks, n_skip, n_offsets,
+    n_nodes)``; the caller adds them up the tree.
+    """
+    n_off = prof_offsets.shape[0]
+    n_skip = skips.shape[0]
+    prof = np.zeros((n_blocks, n_skip, n_off, n_nodes))
+    m = nz.shape[0]
+    step = (m + n_blocks - 1) // n_blocks
+    for b in prange(n_blocks):
+        for i in range(b * step, min(m, (b + 1) * step)):
+            v = vals[i]
+            q = n - 1 - nz[i] if reverse else nz[i]
+            for s in range(n_skip):
+                for j in range(n_off):
+                    p = q + 1 + skips[s] - prof_offsets[j]
+                    if lo <= p < hi and site[p] != none:
+                        prof[b, s, j, site[p]] += v
+    return prof
