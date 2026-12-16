@@ -20,6 +20,13 @@ known, this scans a track for that signature, two ways at once:
    falls away past k. Leading Ns in a candidate (a junction UMI) move its
    artifact base that many bases upstream.
 
+Pooled sums can be made by one very highly covered locus, or by sequence
+context that enriches a candidate the same at every match length. So the scan
+also computes them with each site's artifact-base value and background mean
+capped (:func:`signal_cap`), a bootstrap interval over sites matching at least
+``DEEP_LEN`` bases, and the rise of the capped ratio from 3 to ``DEEP_LEN``
+matching bases; the call needs these too (:func:`check_candidate`).
+
 Candidates are also scored against the other strand's signal ("opposite"),
 which catches swapped strand labels. (The opposite k-mer table only mirrors the
 same-strand one: k-mer K at offset d there is revcomp(K) at offset k - 1 - d
@@ -37,6 +44,7 @@ later runs skip parsing the FASTA.
 """
 
 import argparse
+import hashlib
 import sys
 import textwrap
 import time
@@ -50,10 +58,14 @@ from kackle.bigwig import bigwig_chrom_sizes, read_chrom_values
 from kackle.cli_common import KackleArgumentFormatter, intersect_ordered, read_chrom_sizes
 from kackle.computation import (
     revcomp_codes,
+    scan_bootstrap,
+    scan_hot_excess,
     scan_nonzero,
     scan_profile,
+    scan_select_sites,
     scan_site_codes,
     scan_site_counts,
+    scan_window_sweep,
     unpack_codes,
 )
 from kackle.motifs import _BASE_CODES, _sequence_codes, open_fasta
@@ -72,11 +84,29 @@ PROFILE_OFFSETS = np.arange(-FLANK_OUT, FLANK_OUT + 1, dtype=np.int64)
 METAPLOT_CLASSES = ((3, 3), (4, 4), (5, 5), (6, 7), (8, None))
 #: Bundled candidate lists (``kackle/data``).
 DEFAULT_CANDIDATE_FILES = ("fastp_adapters.tsv", "nascent_adapters.tsv")
-#: Heuristic call: the top candidate's k-mer z, and its ratio over sites
+#: Heuristic call, raw sums: a candidate's k-mer z, and its ratio over sites
 #: matching at least 5 bases, must reach these, and the ratio must not fall
 #: from 5 to 8 matching bases.
 CALL_MIN_Z = 6.0
 CALL_MIN_RATIO = 5.0
+#: Robust checks, at sites matching at least ``DEEP_LEN`` bases, with each
+#: site's artifact-base value and background mean capped (see
+#: :func:`signal_cap`): the capped ratio, the lower end of its bootstrap 95%
+#: interval, and the rise (capped ratio there / capped ratio at exactly 3
+#: matching bases) must reach these.
+DEEP_LEN = 8
+CALL_MIN_CAPPED = 5.0
+CALL_MIN_CI_LOWER = 3.0
+CALL_MIN_RISE = 3.0
+#: Per-site cap: this quantile of the nonzero per-base signal values and
+#: background-window means, pooled over both strands and all positions.
+CAP_QUANTILE = 0.999
+#: Bootstrap replicates (Poisson weights per site) for the interval.
+BOOTSTRAP_REPS = 200
+#: Log2 histogram for the cap quantile: bins per octave and range (2^-40..2^40).
+CAP_BINS_PER_OCTAVE = 64
+CAP_BIN_LO = -40 * CAP_BINS_PER_OCTAVE
+CAP_N_BINS = 80 * CAP_BINS_PER_OCTAVE
 
 _COMPLEMENT = str.maketrans("ACGTN", "TGCAN")
 
@@ -162,6 +192,14 @@ class SiteTree:
     paths: list  # per candidate: node of its first L bases, L = 3..len(prefix)
     skips: np.ndarray  # distinct candidate skips
     skip_index: list  # per candidate: index into ``skips``
+    #: (n_nodes,) int32: index among the nodes of the subtrees of candidate
+    #: prefixes of ``DEEP_LEN`` bases (whose sites are bootstrapped), else -1.
+    deep: np.ndarray = None
+    deep_parent: np.ndarray = None  # (n_deep,) int64: parent's deep index, -1 at depth DEEP_LEN
+
+    @property
+    def n_deep(self):
+        return self.deep_parent.shape[0]
 
     @property
     def n_nodes(self):
@@ -217,14 +255,28 @@ def site_tree(candidates, k, max_len):
     for v in range(len(parent)):
         if depth[v] > k:
             node_kmer[v] = node_kmer[parent[v]]
+    paths = [walk(c.prefix, False) for c in candidates]
+    in_deep = np.zeros(len(parent), bool)
+    for path in paths:
+        if len(path) > DEEP_LEN - 3:
+            in_deep[path[DEEP_LEN - 3]] = True
+    for v in range(len(parent)):  # parents precede children
+        if parent[v] >= 0 and in_deep[parent[v]]:
+            in_deep[v] = True
+    deep = np.full(len(parent), -1, np.int32)
+    deep[in_deep] = np.arange(int(in_deep.sum()), dtype=np.int32)
+    deep_nodes = np.flatnonzero(in_deep)
+    deep_parent = np.array([deep[parent[v]] if parent[v] >= 0 else -1 for v in deep_nodes], np.int64)
     return SiteTree(
         child=np.array(child, np.int32).reshape(-1, 4),
         start3=start3,
         parent=np.array(parent, np.int64),
         node_kmer=node_kmer,
-        paths=[walk(c.prefix, False) for c in candidates],
+        paths=paths,
         skips=np.array(skips, np.int64),
         skip_index=[skips.index(c.skip) for c in candidates],
+        deep=deep,
+        deep_parent=deep_parent,
     )
 
 
@@ -253,6 +305,80 @@ def read_nonzero(bw_fname, chrom, length, piece=1 << 24, n_jobs=2):
     return np.concatenate(pos), np.concatenate(val)
 
 
+def _cumsum0(vals):
+    """Cumulative sums with a leading 0 (float64), for window sums over sparse tracks."""
+    out = np.zeros(vals.shape[0] + 1)
+    np.cumsum(vals, dtype=np.float64, out=out[1:])
+    return out
+
+
+def cap_histogram_add(hist, nz, vals, n, n_blocks):
+    """Add a sparse track to the cap histogram (log2 bins, ``CAP_*``).
+
+    Counts its nonzero values (artifact-base candidates) and the nonzero
+    background-window means at every position at least ``FLANK_OUT`` from the
+    chromosome ends (:func:`kackle.computation.scan_window_sweep`).
+    """
+    v = vals[vals > 0].astype(np.float64)
+    if v.size:
+        j = np.floor(np.log2(v) * CAP_BINS_PER_OCTAVE).astype(np.int64) - CAP_BIN_LO
+        hist += np.bincount(np.clip(j, 0, CAP_N_BINS - 1), minlength=CAP_N_BINS)
+    empty_i, empty_f = np.zeros(0, np.int64), np.zeros(0)
+    scan_window_sweep(nz, _cumsum0(vals), FLANK_OUT, n - FLANK_OUT, FLANK_IN, FLANK_OUT, 0.0, hist,
+                      CAP_BIN_LO, float(CAP_BINS_PER_OCTAVE), n_blocks, empty_i, empty_f)
+
+
+def hist_quantile(hist, q):
+    """The ``q`` quantile of the values in a ``CAP_*`` log2 histogram (geometric within a bin)."""
+    total = hist.sum()
+    if total == 0:
+        return 0.0
+    cum = np.cumsum(hist)
+    j = int(np.searchsorted(cum, q * total, side="left"))
+    j = min(j, hist.size - 1)
+    below = cum[j - 1] if j else 0
+    frac = (q * total - below) / hist[j] if hist[j] else 0.0
+    return float(2.0 ** ((j + CAP_BIN_LO + min(max(frac, 0.0), 1.0)) / CAP_BINS_PER_OCTAVE))
+
+
+def signal_cap(pl_bw, mn_bw, chroms, quantile=CAP_QUANTILE, read_piece=1 << 24, read_jobs=2, verbose=False):
+    """The per-site cap: the ``quantile`` of nonzero per-base values and background means.
+
+    Pools both strands' nonzero signal values and nonzero background-window
+    means (the mean over bases 20..50 away on both sides) at every position,
+    i.e. the values a random site's artifact base and background take; it's the
+    same for every candidate, k-mer and orientation. One pass over the bigWigs,
+    a chromosome ahead, keeping only a log2 histogram (``CAP_BINS_PER_OCTAVE``
+    bins per octave, so within ~1% of the exact quantile).
+    """
+    from numba import get_num_threads
+
+    n_blocks = 4 * get_num_threads()
+    hist = np.zeros(CAP_N_BINS, np.int64)
+
+    def read(item):
+        chrom, length = item
+        return length, [read_nonzero(path, chrom, length, read_piece, read_jobs) for path in (pl_bw, mn_bw)]
+
+    t0 = time.time()
+    with ThreadPoolExecutor(1) as prefetch:
+        nxt = prefetch.submit(read, chroms[0]) if chroms else None
+        for ci in range(len(chroms)):
+            length, tracks = nxt.result()
+            nxt = prefetch.submit(read, chroms[ci + 1]) if ci + 1 < len(chroms) else None
+            for nz, vals in tracks:
+                cap_histogram_add(hist, nz, vals, length, n_blocks)
+            if verbose:
+                print(f"{chroms[ci][0]} cap pass ({time.time() - t0:.0f}s)", file=sys.stderr, flush=True)
+    return hist_quantile(hist, quantile)
+
+
+def boot_key(seed, chrom, strand):
+    """Key of one sequence strand's bootstrap weights (see :func:`kackle.computation.scan_bootstrap`)."""
+    digest = hashlib.blake2b(f"kackle-scan\0{seed}\0{chrom}\0{strand}".encode(), digest_size=8).digest()
+    return np.uint64(int.from_bytes(digest, "little"))
+
+
 @dataclass
 class ScanResult:
     """Genome-wide sums from :func:`scan_bigwigs`.
@@ -277,6 +403,18 @@ class ScanResult:
     #: With ``profile=True``: ``(2, n_candidates, max_len + 1, len(PROFILE_OFFSETS))``,
     #: summed signal at each offset from the artifact base, by exact matching length.
     cand_profile: np.ndarray = None
+    #: Per-site cap (artifact-base value and background mean); NaN = none, and
+    #: then the capped sums equal the raw ones.
+    cap: float = np.nan
+    kmer_signal_capped: np.ndarray = None
+    kmer_background_capped: np.ndarray = None
+    cand_signal_capped: np.ndarray = None
+    cand_background_capped: np.ndarray = None
+    #: ``(n_reps, 2, n_candidates)``: Poisson-bootstrap replicates of the capped
+    #: signal and background sums over sites matching at least ``DEEP_LEN``
+    #: bases (NaN for shorter candidates); ``n_reps`` = 0 without a bootstrap.
+    cand_boot_signal: np.ndarray = None
+    cand_boot_background: np.ndarray = None
 
 
 def scan_bigwigs(
@@ -293,12 +431,27 @@ def scan_bigwigs(
     read_jobs=2,
     verbose=False,
     profile=False,
+    cap_quantile=CAP_QUANTILE,
+    cap=None,
+    bootstrap=BOOTSTRAP_REPS,
+    seed=0,
 ):
     """Scan a strand pair over ``chroms`` (``[(chrom, size)]``); returns a :class:`ScanResult`.
 
     ``profile`` also sums the signal at every offset in ``PROFILE_OFFSETS``
     around each candidate site, for metaplots (one more pass over the nonzero
     bases per strand pair).
+
+    Capped sums: each site's artifact-base value and background mean capped at
+    ``cap``, by default the ``cap_quantile`` of :func:`signal_cap` (a first
+    pass over the bigWigs); ``cap_quantile`` 0 and no ``cap`` = no capping.
+    They are the raw sums minus what capping takes off, which comes only from
+    the bases (signal) and positions (background means) above the cap
+    (:func:`kackle.computation.scan_hot_excess`), so they cost no per-site
+    storage. ``bootstrap`` replicates (0 = none) of the capped sums over sites
+    matching at least ``DEEP_LEN`` bases of a candidate, which are few, give
+    its interval (:func:`kackle.computation.scan_bootstrap`, weights keyed by
+    ``seed``).
     """
     from numba import get_num_threads
 
@@ -349,6 +502,19 @@ def scan_bigwigs(
 
     names = [chrom for chrom, _ in chroms]
     t0 = time.time()
+    if cap is None:
+        cap = signal_cap(pl_bw, mn_bw, chroms, cap_quantile, read_piece, read_jobs, verbose) if cap_quantile > 0 else 0.0
+        clock["cap pass"] = time.time() - t0
+    cap = float(cap) if cap and cap > 0 else 0.0
+    kart_x = np.zeros_like(kart)
+    kbg_x = np.zeros_like(kbg)
+    dart_x = np.zeros_like(dart)
+    dbg_x = np.zeros_like(dbg)
+    n_reps = int(bootstrap) if tree.n_deep else 0
+    boot_art = np.zeros((n_reps, 2, tree.skips.size, tree.n_deep))
+    boot_bg = np.zeros_like(boot_art)
+    empty_i, empty_f, empty_hist = np.zeros(0, np.int64), np.zeros(0), np.zeros(0, np.int64)
+    clock["capped sums and bootstrap"] = 0.0
     with ThreadPoolExecutor(1) as prefetch:
         nxt = prefetch.submit(prepare, names[0]) if names else None
         for ci, chrom in enumerate(names):
@@ -403,29 +569,84 @@ def scan_bigwigs(
                             n_nodes, none, n_prof_blocks,
                         ).sum(0)
             clock["scan"] += time.time() - t
-            del tracks, sites
+            t = time.time()
+            csums, hot = {}, {}
+            for tr in "+-":
+                nz, vals = tracks[tr]
+                csums[tr] = _cumsum0(vals)
+                hot[tr] = (empty_i, empty_f)
+                if cap > 0:
+                    args = (nz, csums[tr], 0, n, FLANK_IN, FLANK_OUT, cap, empty_hist, 0, 0.0, n_blocks)
+                    count = scan_window_sweep(*args, empty_i, empty_f)
+                    if count:
+                        hot[tr] = (np.empty(count, np.int64), np.empty(count))
+                        scan_window_sweep(*args, *hot[tr])
+            for s in "+-":
+                if n_reps:
+                    deep_pos = scan_select_sites(sites[s], tree.deep, lo, hi, none, n_blocks)
+                    other = "-" if s == "+" else "+"
+                    scan_bootstrap(*tracks[s], csums[s], *tracks[other], csums[other], n, s == "-", deep_pos,
+                                   sites[s], tree.deep, tree.skips, FLANK_IN, FLANK_OUT, cap,
+                                   boot_key(seed, chrom, s), boot_art, boot_bg)
+                for tr in "+-":
+                    o = 0 if s == tr else 1
+                    nz, vals = tracks[tr]
+                    if cap > 0:
+                        res = scan_hot_excess(
+                            nz, vals, n, s == "-", sites[s], tree.node_kmer, lo, hi, offsets, tree.skips, cap,
+                            *hot[tr], n_kmer, n_nodes, none, o == 0,
+                        )
+                        if o == 0:
+                            kart_x += res[0]
+                            kbg_x += res[1]
+                        dart_x[o] += res[2]
+                        dbg_x[o] += res[3]
+            clock["capped sums and bootstrap"] += time.time() - t
+            del tracks, sites, csums, hot
             if verbose:
                 print(f"{chrom} done ({time.time() - t0:.0f}s)", file=sys.stderr, flush=True)
     strand_pool.shutdown()
 
     # Subtree totals give "matches at least L" (the node of the first L bases);
     # exact-length sums are differences along each candidate's path.
-    up_art, up_bg, up_n = up_the_tree(dart, tree.parent), up_the_tree(dbg, tree.parent), up_the_tree(dn, tree.parent)
+    def by_length(x):
+        """Sums by deepest node ``(2, n_skip, ..., n_nodes)`` -> ``(2, n_candidates, max_len + 1, ...)``."""
+        up = up_the_tree(x, tree.parent)
+        out = np.zeros((2, len(candidates), max_len + 1) + up.shape[2:-1])
+        for i, path in enumerate(tree.paths):
+            si = tree.skip_index[i]
+            for li, node in enumerate(path):
+                out[:, i, li + 3] = up[:, si, ..., node]
+                if li + 1 < len(path):
+                    out[:, i, li + 3] -= up[:, si, ..., path[li + 1]]
+        return out
+
+    up_n = up_the_tree(dn, tree.parent)
     shape = (2, len(candidates), max_len + 1)
-    cart, cbg, cn = np.zeros(shape), np.zeros(shape), np.zeros(shape, np.int64)
-    up_prof = up_the_tree(dprof, tree.parent) if profile else None
-    cprof = np.zeros(shape + (PROFILE_OFFSETS.size,)) if profile else None
+    cn = np.zeros(shape, np.int64)
     for i, path in enumerate(tree.paths):
-        si = tree.skip_index[i]
         for li, node in enumerate(path):
-            nxt_node = path[li + 1] if li + 1 < len(path) else None
-            for o in range(2):
-                cart[o, i, li + 3] = up_art[o, si, node] - (up_art[o, si, nxt_node] if nxt_node is not None else 0)
-                cbg[o, i, li + 3] = up_bg[o, si, node] - (up_bg[o, si, nxt_node] if nxt_node is not None else 0)
-                cn[o, i, li + 3] = up_n[node] - (up_n[nxt_node] if nxt_node is not None else 0)
-                if profile:
-                    cprof[o, i, li + 3] = up_prof[o, si, :, node] - (
-                        up_prof[o, si, :, nxt_node] if nxt_node is not None else 0)
+            cn[:, i, li + 3] = up_n[node] - (up_n[path[li + 1]] if li + 1 < len(path) else 0)
+    cart, cbg = by_length(dart), by_length(dbg)
+    cprof = by_length(dprof) if profile else None
+    # Capped = raw - what capping takes off (>= 0 up to rounding).
+    cart_c = np.maximum(by_length(dart - dart_x), 0.0)
+    cbg_c = np.maximum(by_length(dbg - dbg_x), 0.0)
+    kart_c, kbg_c = np.maximum(kart - kart_x, 0.0), np.maximum(kbg - kbg_x, 0.0)
+    # Bootstrap: subtree totals within the deep nodes, read at each candidate's
+    # node of DEEP_LEN bases.
+    for d in range(tree.n_deep - 1, -1, -1):
+        pd_ = tree.deep_parent[d]
+        if pd_ >= 0:
+            boot_art[..., pd_] += boot_art[..., d]
+            boot_bg[..., pd_] += boot_bg[..., d]
+    bart = np.full((n_reps, 2, len(candidates)), np.nan)
+    bbg = np.full_like(bart, np.nan)
+    for i, path in enumerate(tree.paths):
+        if len(path) > DEEP_LEN - 3:
+            d = tree.deep[path[DEEP_LEN - 3]]
+            bart[:, :, i] = boot_art[:, :, tree.skip_index[i], d]
+            bbg[:, :, i] = boot_bg[:, :, tree.skip_index[i], d]
     # k-mer site counts: the subtree count of each depth-k node.
     is_kmer_node = (tree.node_kmer >= 0) & ((tree.parent < 0) | (tree.node_kmer[tree.parent] < 0))
     kn = np.zeros(n_kmer, np.int64)
@@ -437,6 +658,10 @@ def scan_bigwigs(
         k=k, offsets=offsets, candidates=list(candidates), chroms=names,
         kmer_signal=kart, kmer_background=kbg, kmer_sites=kn,
         cand_signal=cart, cand_background=cbg, cand_sites=cn, timings=timings, cand_profile=cprof,
+        cap=cap if cap > 0 else np.nan,
+        kmer_signal_capped=kart_c, kmer_background_capped=kbg_c,
+        cand_signal_capped=cart_c, cand_background_capped=cbg_c,
+        cand_boot_signal=bart, cand_boot_background=bbg,
     )
 
 
@@ -458,57 +683,137 @@ def robust_z(log_ratio, ok):
     return z
 
 
-def kmer_table(result, min_sites=1000):
-    """``(ratio, z)``, each ``(4^k, n_offsets)``; z only for k-mers with ``min_sites`` sites."""
-    ratio = _ratio(result.kmer_signal, result.kmer_background[:, None])
+def kmer_table(result, min_sites=1000, capped=False):
+    """``(ratio, z)``, each ``(4^k, n_offsets)``; z only for k-mers with ``min_sites`` sites.
+
+    ``capped``: from the capped sums (each site's values capped at ``result.cap``).
+    """
+    if capped:
+        ratio = _ratio(result.kmer_signal_capped, result.kmer_background_capped[:, None])
+    else:
+        ratio = _ratio(result.kmer_signal, result.kmer_background[:, None])
     with np.errstate(divide="ignore", invalid="ignore"):
         lr = np.log2(np.where(ratio > 0, ratio, np.nan))
     ok = (result.kmer_sites >= min_sites)[:, None] & np.isfinite(lr)
     return ratio, robust_z(lr, ok)
 
 
+def _at_least(art, bg):
+    """Ratios over sites matching at least L bases, from exact-length sums."""
+    return _ratio(np.cumsum(art[::-1])[::-1], np.cumsum(bg[::-1])[::-1])
+
+
 def candidate_table(result, min_sites=1000):
-    """One dict per candidate and orientation, ranked by the 5' k-mer's z."""
+    """One dict per candidate and orientation, ranked by the 5' k-mer's z (raw sums).
+
+    Raw statistics as before, plus their capped counterparts (``*_capped``),
+    ``rise`` (capped ratio at >= ``DEEP_LEN`` bases / capped ratio at exactly
+    3) and the bootstrap 95% interval of the capped ratio at >= ``DEEP_LEN``
+    (``ci_lo``, ``ci_hi``; NaN without a bootstrap).
+    """
     k, offsets = result.k, result.offsets
     ratio, z = kmer_table(result, min_sites)
+    ratio_c, z_c = kmer_table(result, min_sites, capped=True)
     col = {int(d): j for j, d in enumerate(offsets)}
+    boot = result.cand_boot_signal is not None and result.cand_boot_signal.shape[0] > 0
     rows = []
     for i, cand in enumerate(result.candidates):
         for o, orient in enumerate(("same", "opposite")):
             # Opposite orientation at offset -1 - skip is the same orientation's
             # reverse-complement k-mer at offset k + skip.
-            kr = kz = np.nan
+            kr = kz = krc = kzc = np.nan
             if len(cand.prefix) >= k:
+                code = j = None
                 if o == 0 and -1 - cand.skip in col:
                     code, j = kmer_code(cand.prefix[:k]), col[-1 - cand.skip]
-                    kr, kz = ratio[code, j], z[code, j]
                 elif o == 1 and k + cand.skip in col:
                     code, j = kmer_code(revcomp(cand.prefix[:k])), col[k + cand.skip]
-                    kr, kz = ratio[code, j], z[code, j]
+                if code is not None:
+                    kr, kz, krc, kzc = ratio[code, j], z[code, j], ratio_c[code, j], z_c[code, j]
             art, bg = result.cand_signal[o, i], result.cand_background[o, i]
-            at_least = _ratio(np.cumsum(art[::-1])[::-1], np.cumsum(bg[::-1])[::-1])
+            art_c, bg_c = result.cand_signal_capped[o, i], result.cand_background_capped[o, i]
+            at_least, at_least_c = _at_least(art, bg), _at_least(art_c, bg_c)
+            by_length_c = _ratio(art_c, bg_c)
             n = len(cand.prefix)
+            capped_ge8 = at_least_c[DEEP_LEN] if n >= DEEP_LEN else np.nan
+            ci_lo = ci_hi = np.nan
+            if boot and n >= DEEP_LEN:
+                reps = _ratio(result.cand_boot_signal[:, o, i], result.cand_boot_background[:, o, i])
+                if np.isfinite(reps).any():
+                    ci_lo, ci_hi = np.nanquantile(reps, [0.025, 0.975])
+            with np.errstate(divide="ignore", invalid="ignore"):
+                rise = capped_ge8 / by_length_c[3] if by_length_c[3] > 0 else np.nan
             rows.append(dict(
                 candidate=cand, orientation=orient, kmer=cand.prefix[:k], kmer_ratio=kr, kmer_z=kz,
                 ratio_ge5=at_least[5] if n >= 5 else np.nan,
                 ratio_ge8=at_least[8] if n >= 8 else np.nan,
                 ratio_by_length=_ratio(art, bg), sites_by_length=result.cand_sites[o, i],
+                kmer_ratio_capped=krc, kmer_z_capped=kzc,
+                capped_ge5=at_least_c[5] if n >= 5 else np.nan, capped_ge8=capped_ge8,
+                capped_by_length=by_length_c, rise=rise, ci_lo=ci_lo, ci_hi=ci_hi,
             ))
     rows.sort(key=lambda r: -np.nan_to_num(r["kmer_z"], nan=-np.inf))
     return rows
 
 
-def call_adapter(rows):
-    """The top candidate row if it looks causal (heuristic; see ``CALL_MIN_*``), else None."""
-    if not rows:
-        return None
-    top = rows[0]
-    ge5, ge8 = top["ratio_ge5"], top["ratio_ge8"]
-    if not (top["kmer_z"] >= CALL_MIN_Z and ge5 >= CALL_MIN_RATIO):
-        return None
+@dataclass(frozen=True)
+class CallRule:
+    """Thresholds of :func:`call_adapter` (0 turns a robust check off)."""
+
+    min_z: float = CALL_MIN_Z
+    min_ratio: float = CALL_MIN_RATIO
+    min_capped: float = CALL_MIN_CAPPED
+    min_ci_lower: float = CALL_MIN_CI_LOWER
+    min_rise: float = CALL_MIN_RISE
+
+
+def check_candidate(row, rule=CallRule(), robust=True):
+    """Why a candidate row isn't called: a list of reasons, empty if it passes.
+
+    Raw rule (pooled sums): 5' k-mer z >= ``min_z``, ratio at >= 5 matching
+    bases >= ``min_ratio``, and no fall from >= 5 to >= 8. Robust checks, at
+    >= ``DEEP_LEN`` matching bases with per-site capping: capped ratio >=
+    ``min_capped`` (else one or a few hot loci made the pooled ratio),
+    bootstrap 95% lower bound >= ``min_ci_lower``, and rise >= ``min_rise``
+    (else the enrichment is flat across match lengths: sequence context, not
+    mispriming). Candidates shorter than ``DEEP_LEN`` get the raw rule only; a
+    missing interval (no bootstrap) skips its check. ``robust`` False: the raw
+    rule only.
+    """
+    out = []
+    z, ge5, ge8 = row["kmer_z"], row["ratio_ge5"], row["ratio_ge8"]
+    if not z >= rule.min_z:
+        out.append(f"k-mer z {z:.1f} < {rule.min_z:g}")
+    if not ge5 >= rule.min_ratio:
+        out.append(f"{ge5:.2f}x at >= 5 bases < {rule.min_ratio:g}")
     if np.isfinite(ge8) and ge8 < ge5:
-        return None
-    return top
+        out.append(f"falls from {ge5:.2f}x (>= 5) to {ge8:.2f}x (>= 8)")
+    if not robust or len(row["candidate"].prefix) < DEEP_LEN:
+        return out
+    c8, lo, rise = row["capped_ge8"], row["ci_lo"], row["rise"]
+    if rule.min_capped > 0 and not c8 >= rule.min_capped:
+        kind = "hot locus" if ge8 >= rule.min_capped else "weak"
+        out.append(f"{kind}: capped ratio {c8:.2f} at >= {DEEP_LEN} bases (raw {ge8:.2f}) < {rule.min_capped:g}")
+    if rule.min_ci_lower > 0 and np.isfinite(row["ci_hi"]) and not lo >= rule.min_ci_lower:
+        out.append(f"uncertain: bootstrap 95% CI {lo:.2f}-{row['ci_hi']:.2f} at >= {DEEP_LEN} bases, "
+                   f"lower bound < {rule.min_ci_lower:g}")
+    if rule.min_rise > 0 and not rise >= rule.min_rise:
+        out.append(f"flat across lengths: rise {rise:.2f} (capped >= {DEEP_LEN} / 3 bases) < {rule.min_rise:g}")
+    return out
+
+
+def call_adapter(rows, rule=CallRule()):
+    """The best-ranked candidate row that passes :func:`check_candidate`, else None.
+
+    Rows are ranked by k-mer z, so only candidates with z >= ``min_z`` can pass;
+    one that a hot locus put on top doesn't hide a causal adapter below it.
+    """
+    for r in rows:
+        if not r["kmer_z"] >= rule.min_z:
+            break
+        if not check_candidate(r, rule):
+            return r
+    return None
 
 
 def _fmt(v):
@@ -636,35 +941,45 @@ def write_metaplots(result, rows, out_prefix, n_plots=3):
     return pngs
 
 
-def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=3):
+def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=3, rule=CallRule()):
     """Write ``PREFIX.kmers.tsv`` / ``PREFIX.candidates.tsv`` / ``PREFIX.sums.npz``; return the report text.
 
     With ``result.cand_profile``, also metaplots of the top ``n_metaplots``
-    distinct candidates (:func:`write_metaplots`).
+    distinct candidates (:func:`write_metaplots`). ``rule``: the call's
+    thresholds (:func:`check_candidate`).
     """
     k, offsets = result.k, result.offsets
     max_len = max_len or result.cand_signal.shape[2] - 1
     ratio, z = kmer_table(result, min_sites)
+    ratio_c, z_c = kmer_table(result, min_sites, capped=True)
     d_art = int(np.flatnonzero(offsets == -1)[0])
     best = []
     with open(f"{out_prefix}.kmers.tsv", "w") as h:
-        h.write("kmer\tn_sites\tratio_art\tz_art\tbest_offset\tratio_best\tz_best\texcess_art\n")
+        h.write("kmer\tn_sites\tratio_art\tz_art\tbest_offset\tratio_best\tz_best\texcess_art"
+                "\tratio_art_capped\tz_art_capped\n")
         order = np.argsort(-np.nan_to_num(z[:, d_art], nan=-np.inf), kind="stable")
         for code in order:
             zz = np.where(np.isfinite(z[code]), z[code], -np.inf)
             j = int(np.argmax(zz)) if np.isfinite(zz).any() else d_art
             row = (kmer_str(code, k), int(result.kmer_sites[code]), ratio[code, d_art], z[code, d_art],
                    int(offsets[j]), ratio[code, j], z[code, j],
-                   result.kmer_signal[code, d_art] - result.kmer_background[code])
+                   result.kmer_signal[code, d_art] - result.kmer_background[code],
+                   ratio_c[code, d_art], z_c[code, d_art])
             h.write("\t".join(_fmt(v) for v in row) + "\n")
             if np.isfinite(z[code, j]):
                 best.append((z[code, j], kmer_str(code, k), int(offsets[j]), ratio[code, j]))
     rows = candidate_table(result, min_sites)
+    for r in rows:
+        r["check"] = check_candidate(r, rule)
     lengths = range(3, max_len + 1)
+    robust_keys = ("kmer_ratio_capped", "kmer_z_capped", "capped_ge5", "capped_ge8", "rise", "ci_lo", "ci_hi")
     with open(f"{out_prefix}.candidates.tsv", "w") as h:
+        # New columns go after the old ones, so the old ones keep their places.
         h.write("candidate\torientation\tkmer\tkmer_ratio\tkmer_z\tratio_ge5\tratio_ge8\t"
                 + "\t".join(f"ratio_L{n}" for n in lengths) + "\t"
-                + "\t".join(f"sites_L{n}" for n in lengths) + "\tnames\n")
+                + "\t".join(f"sites_L{n}" for n in lengths) + "\tnames\t"
+                + "kmer_ratio_capped\tkmer_z_capped\tcapped_ge5\tcapped_ge8\trise\tci_lo_ge8\tci_hi_ge8\t"
+                + "\t".join(f"capped_L{n}" for n in lengths) + "\tcall_check\n")
         for r in rows:
             h.write("\t".join(
                 [r["candidate"].label, r["orientation"], r["kmer"]]
@@ -672,20 +987,34 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=
                 + [_fmt(r["ratio_by_length"][n]) for n in lengths]
                 + [str(r["sites_by_length"][n]) for n in lengths]
                 + ["; ".join(r["candidate"].names)]
+                + [_fmt(r[key]) for key in robust_keys]
+                + [_fmt(r["capped_by_length"][n]) for n in lengths]
+                + ["; ".join(r["check"]) or "pass"]
             ) + "\n")
     np.savez_compressed(
         f"{out_prefix}.sums.npz", k=k, offsets=offsets,
         kmer_signal=result.kmer_signal, kmer_background=result.kmer_background, kmer_sites=result.kmer_sites,
         cand_signal=result.cand_signal, cand_background=result.cand_background, cand_sites=result.cand_sites,
         candidates=np.array([c.label for c in result.candidates]),
+        cap=result.cap, kmer_signal_capped=result.kmer_signal_capped,
+        kmer_background_capped=result.kmer_background_capped, cand_signal_capped=result.cand_signal_capped,
+        cand_background_capped=result.cand_background_capped, cand_boot_signal=result.cand_boot_signal,
+        cand_boot_background=result.cand_boot_background,
         **({} if result.cand_profile is None else
            dict(cand_profile=result.cand_profile, profile_offsets=PROFILE_OFFSETS)),
     )
 
     lines = [f"Scanned {len(result.chroms)} chromosomes, {len(result.candidates)} candidate sequences."]
-    call = call_adapter(rows)
+    if np.isfinite(result.cap):
+        lines.append(f"Per-site cap (artifact base and background mean): {result.cap:.4g}.")
+    call = call_adapter(rows, rule)
     if call is None:
         lines.append("No candidate looks like an artifact source (see the tables below).")
+        raw_only = [r for r in rows if r["kmer_z"] >= rule.min_z and not check_candidate(r, rule, robust=False)]
+        if raw_only:
+            r = raw_only[0]
+            lines.append(f"{r['candidate'].label} ({r['orientation']} strand) passes the raw rule but not the "
+                         f"robust checks: " + "; ".join(r["check"]) + ".")
     else:
         names = call["candidate"].names
         lines.append(
@@ -693,7 +1022,10 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=
             f"{names[0]}" + (f" and {len(names) - 1} more" if len(names) > 1 else "")
             + f". 5' k-mer {call['kmer']} at {call['kmer_ratio']:.1f}x (z = {call['kmer_z']:.1f}); "
             f"{call['ratio_ge5']:.1f}x at sites matching >= 5 bases"
-            + (f", {call['ratio_ge8']:.1f}x at >= 8." if np.isfinite(call["ratio_ge8"]) else ".")
+            + (f", {call['ratio_ge8']:.1f}x at >= 8" if np.isfinite(call["ratio_ge8"]) else "")
+            + (f"; capped {call['capped_ge8']:.1f}x at >= {DEEP_LEN}" if np.isfinite(call["capped_ge8"]) else "")
+            + (f" (95% CI {call['ci_lo']:.1f}-{call['ci_hi']:.1f})" if np.isfinite(call["ci_lo"]) else "")
+            + (f", rise {call['rise']:.1f}" if np.isfinite(call["rise"]) else "") + "."
         )
     lines.append("")
     lines.append("Top k-mers by z at any offset (offset = signal position - k-mer start; -1 = artifact base):")
@@ -702,15 +1034,22 @@ def write_reports(result, out_prefix, min_sites=1000, max_len=None, n_metaplots=
         lines.append(f"  {km:<8}{off:>6}{rr:>10.2f}{zz:>8.1f}")
     lines.append("")
     lines.append("Top candidates (5' k-mer at the artifact base; ratio at sites matching >= 5 / >= 8 bases;")
-    lines.append("candidates with the same scores, which differ only past where any site matches, are merged):")
+    lines.append(f"capped ratio at >= {DEEP_LEN} and rise = capped >= {DEEP_LEN} / capped 3 bases; candidates with "
+                 "the same scores,")
+    lines.append("which differ only past where any site matches, are merged; why each is or isn't called below it,")
+    lines.append("raw rule first, then the robust checks; all reasons are in call_check):")
     for r, similar in distinct_top(rows, 8):
         names = r["candidate"].names
         more = len(names) - 1 + similar
         lines.append(
             f"  {r['candidate'].label:<22}{r['orientation']:<10}{r['kmer_ratio']:>8.2f} z={r['kmer_z']:>5.1f}"
-            f"  >=5:{r['ratio_ge5']:>8.1f}  >=8:{r['ratio_ge8']:>8.1f}  {names[0]}"
+            f"  >=5:{r['ratio_ge5']:>8.1f}  >=8:{r['ratio_ge8']:>8.1f}  cap:{r['capped_ge8']:>8.1f}"
+            f"  rise:{r['rise']:>6.1f}  {names[0]}"
             + (f" (+{more} more)" if more else "")
         )
+        # Robust reasons only once the raw rule passes (all are in call_check).
+        why = check_candidate(r, rule, robust=False) or r["check"]
+        lines.append("      " + ("called" if r is call else "passes" if not why else "not called: " + "; ".join(why)))
     if result.cand_profile is not None and n_metaplots:
         pngs = write_metaplots(result, rows, out_prefix, n_metaplots)
         lines.append("")
@@ -732,10 +1071,15 @@ def parse_args(argv=None):
 
             Writes PREFIX.kmers.tsv (every k-mer's enrichment at the artifact base and at its
             best offset), PREFIX.candidates.tsv (candidates ranked, with ratio by matching
-            length), PREFIX.sums.npz (raw sums), PREFIX.metaplot.<rank>.png and
+            length, raw and with per-site capping, and why each is or isn't called),
+            PREFIX.sums.npz (raw and capped sums), PREFIX.metaplot.<rank>.png and
             PREFIX.metaplot.tsv (signal around the top candidates' sites, by match length)
             and prints a report. A causal adapter's spike keeps rising with matching length;
-            a chance k-mer hit doesn't. If one is found,
+            a chance k-mer hit doesn't. A candidate is called if it passes the raw rule (5'
+            k-mer z >= 6, >= 5x at >= 5 matching bases, no fall from >= 5 to >= 8) and, at
+            >= 8 matching bases with per-site capping, the robust checks: capped ratio,
+            its bootstrap lower bound, and its rise over 3 matching bases (hot loci and
+            sequence context fail these). If one is found,
             correct with: kackle ... -f genome.fa --adapter SEQ (FASTA mode).
             """
         ),
@@ -761,6 +1105,22 @@ def parse_args(argv=None):
     parser.add_argument("--metaplots", type=int, default=3, metavar="N",
                         help="Metaplots of signal around the top N distinct candidates' sites, by match "
                              "length (0 = none, which skips their extra pass over the signal).")
+    parser.add_argument("--cap-quantile", type=float, default=CAP_QUANTILE, metavar="Q",
+                        help="Cap each site's artifact-base value and background mean at this quantile of the "
+                             "nonzero per-base signal and background means (one extra pass over the bigWigs), "
+                             "for the capped columns and robust checks; 0 = no cap (capped = raw).")
+    parser.add_argument("--bootstrap", type=int, default=BOOTSTRAP_REPS, metavar="N",
+                        help=f"Bootstrap replicates over sites matching >= {DEEP_LEN} bases, for the capped "
+                             "ratio's 95%% interval (0 = none, skipping the interval check).")
+    parser.add_argument("--bootstrap-seed", type=int, default=0, help="Seed of the bootstrap weights.")
+    parser.add_argument("--min-capped-ratio", type=float, default=CALL_MIN_CAPPED, metavar="X",
+                        help=f"Call only if the capped ratio at >= {DEEP_LEN} matching bases reaches this "
+                             "(0 = no check).")
+    parser.add_argument("--min-ci-lower", type=float, default=CALL_MIN_CI_LOWER, metavar="X",
+                        help="... and its bootstrap 95%% lower bound reaches this (0 = no check).")
+    parser.add_argument("--min-rise", type=float, default=CALL_MIN_RISE, metavar="X",
+                        help=f"... and capped ratio at >= {DEEP_LEN} / capped ratio at 3 matching bases "
+                             "reaches this (0 = no check).")
     parser.add_argument("--chroms", metavar="LIST", help="Comma-separated chromosome subset (default: all but chrM).")
     parser.add_argument("--genome-cache", metavar="DIR",
                         help="Optional: cache the genome 2-bit packed here (~0.75 GB for hg38; any candidates).")
@@ -773,6 +1133,10 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.numba_threads != "auto":
         args.numba_threads = int(args.numba_threads)
+    if not 0 <= args.cap_quantile < 1:
+        parser.error("--cap-quantile must be in [0, 1)")
+    if args.bootstrap < 0:
+        parser.error("--bootstrap must be >= 0")
     return args
 
 
@@ -800,12 +1164,14 @@ def run_scan(argv=None):
         k=args.kmer, max_offset=args.max_offset, max_len=args.max_len,
         genome_cache_dir=args.genome_cache, read_piece=args.read_piece, read_jobs=args.read_jobs,
         verbose=args.verbose, profile=args.metaplots > 0,
+        cap_quantile=args.cap_quantile, bootstrap=args.bootstrap, seed=args.bootstrap_seed,
     )
     if args.verbose:
         print("Time by stage: " + ", ".join(
             f"{key}: {v:.1f}s" if isinstance(v, float) else f"{key}: {v}" for key, v in result.timings.items()
         ), file=sys.stderr)
-    sys.stdout.write(write_reports(result, args.out_prefix, args.min_sites, args.max_len, args.metaplots))
+    rule = CallRule(min_capped=args.min_capped_ratio, min_ci_lower=args.min_ci_lower, min_rise=args.min_rise)
+    sys.stdout.write(write_reports(result, args.out_prefix, args.min_sites, args.max_len, args.metaplots, rule))
 
 
 if __name__ == "__main__":
