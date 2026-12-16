@@ -188,6 +188,11 @@ percentile of the track's nonzero per-base values and background means:
   Mispriming is about 1× at 3 matching bases and climbs steeply with each one; enrichment
   that's the same 3–4× at every length is sequence context (`flat across lengths`).
 
+The cap is one value per run, the same for every candidate, k-mer and orientation. A per-candidate
+cap over each candidate's own sites (which include its spikes) comes out higher, so strong
+adapters' capped ratios here are lower than with such a cap (e.g. 37× instead of 72× for one
+PRO-seq library), still far above 5.
+
 `0` turns a check off, and `--cap-quantile 0` turns capping off (capped columns equal the
 raw ones). Candidates are tried in rank order, so one that a hot locus put on top doesn't
 hide a causal adapter below it. Candidates shorter than 8 bases get the raw rule only. The
@@ -221,7 +226,10 @@ A whole-genome hg38 scan takes about 30 s on 16 threads at about 2 GB. Only the 
 signal bases are visited, and bigWigs are read sparsely, both strands at once, one chromosome
 ahead. The cap needs one more pass over the bigWigs (reads only, keeping a histogram); the
 capped sums need no per-site storage, since capping only changes the few bases and positions
-above the cap, and the bootstrap only visits sites matching ≥ 8 bases of a candidate. With `--genome-cache DIR` (optional) the genome is kept 2-bit packed, about 0.75 GB
+above the cap, and the bootstrap only visits sites matching ≥ 8 bases of a candidate. On one hg38
+PRO-seq library (16 threads, warm genome cache) that takes the scan from 17 s to 34 s and
+from 1.9 to 2.2 GB: 14 s for the cap pass, about 3 s each for the capped sums and the
+bootstrap. `--cap-quantile 0 --bootstrap 0` gives the old time. With `--genome-cache DIR` (optional) the genome is kept 2-bit packed, about 0.75 GB
 for hg38. That skips the FASTA parse and brings later runs down to about 19 s. One cache
 serves any candidate list.
 
