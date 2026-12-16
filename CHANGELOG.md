@@ -21,6 +21,20 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   genome 2-bit packed (`GenomeCache` in `kackle.site_cache`, about 0.75 GB for hg38) so later
   runs skip parsing the FASTA. A whole-genome hg38 scan takes about 30 s on 16 threads at
   about 2 GB, or about 19 s with a warm cache.
+- `kackle-scan` robust statistics against hot loci and sequence context. Each site's
+  artifact-base value and background mean are capped at a quantile of the track's nonzero
+  per-base values and background means (`--cap-quantile`, default 0.999, from one extra read
+  of the bigWigs; `0` = no cap). Capped sums are the raw sums minus what capping takes off,
+  which only the bases and positions above the cap contribute, so they need no per-site
+  storage. A Poisson bootstrap over sites matching ≥ 8 bases (`--bootstrap N`, default 200,
+  `--bootstrap-seed`) gives the capped ratio's 95% interval. New columns, after the old ones:
+  capped ratios by match length, `capped_ge5`/`capped_ge8`, the capped 5′ k-mer ratio and z,
+  `rise` (capped ≥ 8 over capped 3 bases), `ci_lo_ge8`/`ci_hi_ge8` and `call_check`; the
+  k-mer table gets the capped ratio and z at the artifact base.
+  The call now also needs, at ≥ 8 matching bases, a capped ratio ≥ 5 (`--min-capped-ratio`),
+  a bootstrap lower bound ≥ 3 (`--min-ci-lower`) and a rise ≥ 3 (`--min-rise`), and it takes
+  the best-ranked candidate that passes rather than only the top one. The report says why
+  each listed candidate is or isn't called (`hot locus`, `flat across lengths`, ...).
 
 ## [0.4.0] - 2026-12-06
 

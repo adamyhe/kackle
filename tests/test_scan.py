@@ -1,5 +1,6 @@
 """``kackle-scan``: adapter look-alike enrichment, checked against a brute-force reference."""
 
+import math
 import subprocess
 import sys
 
@@ -9,7 +10,7 @@ import pytest
 
 from kackle import scan
 from kackle.bigwig import write_bigwig
-from kackle.computation import n_runs, pack_codes, revcomp_codes, unpack_codes
+from kackle.computation import keyed_uniform, n_runs, pack_codes, revcomp_codes, unpack_codes
 from kackle.motifs import _sequence_codes, open_fasta
 from kackle.site_cache import GenomeCache
 
@@ -65,13 +66,31 @@ def write_tracks(tmp_path, chrom_sizes, seed=0, density=0.05):
     return paths, dense
 
 
-def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len):
-    """Every sum straight from its definition, one site at a time."""
+def poisson1(u):
+    """Poisson(1) by inversion, as the bootstrap kernel draws it."""
+    cdf = np.cumsum([math.exp(-1.0) / math.factorial(i) for i in range(13)])
+    w = 0
+    while w < 12 and u > cdf[w]:
+        w += 1
+    return w
+
+
+def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len, cap=np.inf, n_reps=0, seed=0):
+    """Every sum straight from its definition, one site at a time.
+
+    Also capped sums (each site's values capped at ``cap``) and ``n_reps``
+    bootstrap replicates of the capped sums over sites matching >= DEEP_LEN
+    bases, returned in a dict after the raw sums.
+    """
     n_kmer = 4 ** k
     kart = np.zeros((n_kmer, offsets.size)); kbg = np.zeros(n_kmer); kn = np.zeros(n_kmer, np.int64)
     shape = (2, len(candidates), max_len + 1)
     cart, cbg, cn = np.zeros(shape), np.zeros(shape), np.zeros(shape, np.int64)
     cprof = np.zeros(shape + (scan.PROFILE_OFFSETS.size,))
+    capped = dict(kmer_signal_capped=np.zeros_like(kart), kmer_background_capped=np.zeros_like(kbg),
+                  cand_signal_capped=np.zeros_like(cart), cand_background_capped=np.zeros_like(cbg))
+    boot_art = np.zeros((n_reps, 2, len(candidates)))
+    boot_bg = np.zeros_like(boot_art)
     cand_codes = [[ "ACGT".index(b) for b in c.prefix] for c in candidates]
     max_skip = max([c.skip for c in candidates] + [0])
     fa = open_fasta(fasta)
@@ -89,12 +108,16 @@ def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len):
                     return (sig[a + scan.FLANK_IN:a + scan.FLANK_OUT + 1].sum()
                             + sig[a - scan.FLANK_OUT:a - scan.FLANK_IN + 1].sum()) / scan.BG_OFFSETS.size
 
+                key = scan.boot_key(seed, chrom, s)
                 for p in range(lo, hi):
                     if o == 0 and (codes[p:p + k] < 4).all():
                         code = int(sum(int(c) << (2 * (k - 1 - j)) for j, c in enumerate(codes[p:p + k])))
                         kn[code] += 1
                         kbg[code] += bg(p - 1)
                         kart[code] += sig[p + offsets]
+                        capped["kmer_background_capped"][code] += min(bg(p - 1), cap)
+                        capped["kmer_signal_capped"][code] += np.minimum(sig[p + offsets], cap)
+                    weights = [poisson1(keyed_uniform(key, p, r)) for r in range(n_reps)]
                     for i, cand in enumerate(candidates):
                         length = 0
                         while length < len(cand_codes[i]) and codes[p + length] == cand_codes[i][length]:
@@ -105,7 +128,17 @@ def brute_force(fasta, chrom_sizes, dense, candidates, k, offsets, max_len):
                             cbg[o, i, length] += bg(a)
                             cn[o, i, length] += 1
                             cprof[o, i, length] += sig[a + scan.PROFILE_OFFSETS]
-    return kart, kbg, kn, cart, cbg, cn, cprof
+                            capped["cand_signal_capped"][o, i, length] += min(sig[a], cap)
+                            capped["cand_background_capped"][o, i, length] += min(bg(a), cap)
+                            if length >= scan.DEEP_LEN:
+                                for r, w in enumerate(weights):
+                                    boot_art[r, o, i] += w * min(sig[a], cap)
+                                    boot_bg[r, o, i] += w * min(bg(a), cap)
+    for i, cand in enumerate(candidates):
+        if len(cand.prefix) < scan.DEEP_LEN:
+            boot_art[:, :, i] = boot_bg[:, :, i] = np.nan
+    extra = dict(capped, cand_boot_signal=boot_art, cand_boot_background=boot_bg)
+    return kart, kbg, kn, cart, cbg, cn, cprof, extra
 
 
 @pytest.mark.parametrize("read_piece", [0, 700])
@@ -118,13 +151,13 @@ def test_scan_matches_brute_force_and_genome_cache(tmp_path, read_piece):
     )
     k, max_offset, max_len = 4, 3, 9
     offsets = np.arange(-max_offset, max_offset + 1)
-    expected = brute_force(fasta, CHROMS, dense, candidates, k, offsets, max_len)
+    expected = brute_force(fasta, CHROMS, dense, candidates, k, offsets, max_len)[:-1]
     runs = {}
     for label, cache_dir in (("live", None), ("cold", tmp_path / "gc"), ("warm", tmp_path / "gc")):
         runs[label] = scan.scan_bigwigs(
             str(paths["+"]), str(paths["-"]), str(fasta), CHROMS, candidates, k=k,
             max_offset=max_offset, max_len=max_len, genome_cache_dir=cache_dir, read_piece=read_piece,
-            profile=label != "live",
+            profile=label != "live", cap_quantile=0, bootstrap=0,
         )
     assert runs["cold"].timings["genome cache hits"] == 0
     assert runs["warm"].timings["genome cache hits"] == len(CHROMS)
@@ -174,7 +207,9 @@ def test_cli_names_a_planted_adapter(tmp_path, capsys):
             seq = str(fa[chrom][:]).upper()
             if strand == "-":
                 seq = scan.revcomp(seq)
-            vals = rng.poisson(1.0, n).astype(np.float64)
+            # Variable coverage, as in real tracks; on flat Poisson(1) the per-site
+            # cap (~5) would bound every capped ratio near 5.
+            vals = rng.poisson(variable_rate(rng, n)).astype(np.float64)
             for p in range(1, n - len(adapter)):
                 length = 0
                 while length < len(adapter) and seq[p + length] == adapter[length]:
@@ -226,3 +261,202 @@ def test_cli_reports_nothing_on_clean_signal(tmp_path, capsys):
 def test_scan_cli_does_not_import_pandas():
     code = "import sys, kackle.scan; assert 'pandas' not in sys.modules, 'pandas imported'"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+DEEP_CANDS = ["TGGAATTC=ra3", "NNNTGGAT=umi", "GGTT=short", "TGGTGGTGG=deep", "NGGTGGTGTT=deep_umi"]
+
+
+@pytest.mark.parametrize("cap", [1.0, 20.0])
+def test_capped_sums_and_bootstrap_match_brute_force(tmp_path, cap):
+    """cap 1 caps most background means, cap 20 most nonzero artifact bases."""
+    fasta = random_genome(tmp_path, CHROMS)
+    paths, dense = write_tracks(tmp_path, CHROMS)
+    candidates = scan.read_candidates(extra=DEEP_CANDS, max_len=10, defaults=False)
+    k, max_offset, max_len, n_reps = 4, 3, 10, 7
+    offsets = np.arange(-max_offset, max_offset + 1)
+    *raw, extra = brute_force(fasta, CHROMS, dense, candidates, k, offsets, max_len, cap=cap, n_reps=n_reps,
+                              seed=3)
+    got = scan.scan_bigwigs(str(paths["+"]), str(paths["-"]), str(fasta), CHROMS, candidates, k=k,
+                            max_offset=max_offset, max_len=max_len, cap=cap, bootstrap=n_reps, seed=3)
+    assert got.cap == cap
+    names = ("kmer_signal", "kmer_background", "kmer_sites", "cand_signal", "cand_background", "cand_sites")
+    for name, want in zip(names, raw):
+        np.testing.assert_allclose(getattr(got, name), want, rtol=1e-9, atol=1e-9, err_msg=name)
+    for name, want in extra.items():
+        np.testing.assert_allclose(getattr(got, name), want, rtol=1e-9, atol=1e-6, err_msg=name)
+    # The test exercises capping and bootstrapped sites.
+    assert (extra["cand_signal_capped"] < raw[3] - 1e-9).any()
+    assert (extra["cand_background_capped"] < raw[4] - 1e-9).any() or cap > 10
+    assert np.nansum(extra["cand_boot_signal"]) > 0
+    # No cap: capped sums are the raw ones.
+    plain = scan.scan_bigwigs(str(paths["+"]), str(paths["-"]), str(fasta), CHROMS, candidates, k=k,
+                              max_offset=max_offset, max_len=max_len, cap_quantile=0, bootstrap=0)
+    assert np.isnan(plain.cap) and plain.cand_boot_signal.shape[0] == 0
+    np.testing.assert_allclose(plain.cand_signal_capped, plain.cand_signal, rtol=1e-12)
+    np.testing.assert_allclose(plain.kmer_background_capped, plain.kmer_background, rtol=1e-12)
+
+
+def test_signal_cap_is_the_pooled_quantile(tmp_path):
+    paths, dense = write_tracks(tmp_path, CHROMS, seed=2)
+    values = []
+    for (strand, chrom), sig in dense.items():
+        values.append(sig[sig > 0])
+        n = sig.size
+        w = scan.FLANK_OUT - scan.FLANK_IN + 1
+        means = np.array([(sig[g - scan.FLANK_OUT:g - scan.FLANK_IN + 1].sum()
+                           + sig[g + scan.FLANK_IN:g + scan.FLANK_OUT + 1].sum()) / (2 * w)
+                          for g in range(scan.FLANK_OUT, n - scan.FLANK_OUT)])
+        values.append(means[means > 0])
+    values = np.concatenate(values)
+    for q in (0.5, 0.9, 0.999):
+        got = scan.signal_cap(str(paths["+"]), str(paths["-"]), CHROMS, q)
+        want = np.quantile(values, q)
+        assert abs(np.log2(got / want)) <= 1.5 / scan.CAP_BINS_PER_OCTAVE, (q, got, want)
+
+
+def uniform_genome(tmp_path, sizes, seed, plant=()):
+    """Uniform random A/C/G/T chromosomes; ``plant`` = ``[(chrom, pos, seq)]`` written over them."""
+    rng = np.random.default_rng(seed)
+    seqs = {chrom: rng.choice(list("ACGT"), n) for chrom, n in sizes}
+    for chrom, pos, seq in plant:
+        seqs[chrom][pos:pos + len(seq)] = list(seq)
+    seqs = {chrom: "".join(s) for chrom, s in seqs.items()}
+    fasta = tmp_path / "genome.fa"
+    fasta.write_text("".join(f">{chrom}\n{seq}\n" for chrom, seq in seqs.items()))
+    (tmp_path / "chrom.sizes").write_text("".join(f"{c}\t{n}\n" for c, n in sizes))
+    return fasta, seqs
+
+
+def match_lengths(seq, target):
+    """Exact match length of ``target`` at every start of ``seq``."""
+    codes = np.frombuffer(seq.encode(), np.uint8)
+    length = np.zeros(codes.size, np.int64)
+    alive = np.ones(codes.size, bool)
+    for j, c in enumerate(target.encode()):
+        shifted = np.zeros(codes.size, np.uint8)
+        shifted[:codes.size - j] = codes[j:]
+        alive &= shifted == c
+        length += alive
+    return length
+
+
+def variable_rate(rng, n, segment=2000):
+    """Per-base expected signal, lognormal by 2-kb segment: like real tracks, a few hot regions."""
+    return np.repeat(rng.lognormal(-1.0, 1.5, n // segment + 1), segment)[:n]
+
+
+def write_signal(tmp_path, sizes, seqs, artifact_values, seed, variable=True):
+    """Poisson tracks (rate: :func:`variable_rate`, or 1 everywhere), with
+    ``artifact_values(chrom, strand, seq, rng, rate)`` -> new values (oriented, NaN = keep)."""
+    rng = np.random.default_rng(seed)
+    paths = {}
+    for strand, sign in (("+", 1.0), ("-", -1.0)):
+        rows = []
+        for chrom, n in sizes:
+            seq = seqs[chrom] if strand == "+" else scan.revcomp(seqs[chrom])
+            rate = variable_rate(rng, n) if variable else np.ones(n)
+            vals = rng.poisson(rate).astype(np.float64)
+            new = artifact_values(chrom, strand, seq, rng, rate)
+            ok = np.isfinite(new)
+            vals[np.flatnonzero(ok)] = new[ok]
+            if strand == "-":
+                vals = vals[::-1]
+            pos = np.flatnonzero(vals)
+            rows.append(pd.DataFrame({"chrom": chrom, "start": pos, "end": pos + 1, "value": sign * vals[pos]}))
+        paths[strand] = tmp_path / f"sig{strand}.bw"
+        write_bigwig(pd.concat(rows, ignore_index=True), paths[strand], sizes)
+    return paths
+
+
+def run_cli(tmp_path, paths, fasta, extra):
+    scan.run_scan([
+        "-i", str(paths["+"]), "-I", str(paths["-"]), "-f", str(fasta), "-c", str(tmp_path / "chrom.sizes"),
+        "-o", str(tmp_path / "out"), "--min-sites", "20", "--numba-threads", "2", "--metaplots", "0",
+        "--no-default-candidates", *extra,
+    ])
+    with open(tmp_path / "out.candidates.tsv") as fh:
+        header = fh.readline().rstrip("\n").split("\t")
+        rows = [dict(zip(header, line.rstrip("\n").split("\t"))) for line in fh]
+    return rows
+
+
+SIZES = [("chr1", 400_000), ("chr2", 300_000)]
+
+
+def test_hot_locus_is_not_called(tmp_path, capsys):
+    """One very high artifact base at a full-length match: huge pooled ratios, nothing after capping."""
+    cand = "GTCAGTCCTAGCAATG"
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=11, plant=[("chr1", 200_000, cand)])
+
+    def values(chrom, strand, seq, rng, rate):
+        out = np.full(len(seq), np.nan)
+        if chrom == "chr1" and strand == "+":
+            out[200_000 - 1] = 1e5
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=12, variable=False)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=hot"])
+    report = capsys.readouterr().out
+    top = rows[0]
+    assert top["candidate"] == cand and top["orientation"] == "same"
+    # The raw rule passes ...
+    assert float(top["kmer_z"]) >= 6 and float(top["ratio_ge5"]) >= 5 and float(top["ratio_ge8"]) > 100
+    # ... but capping takes the hot locus down to the background.
+    assert float(top["capped_ge8"]) < 3
+    assert top["call_check"].startswith("hot locus: capped ratio")
+    assert "No candidate looks like an artifact source" in report
+    assert "passes the raw rule but not the robust checks: hot locus" in report
+
+
+def test_flat_enrichment_is_not_called(tmp_path, capsys):
+    """Enriched ~7x at 3 matching bases and only a little more at >= 8: context, not mispriming."""
+    cand = "ACGGTCATGCATTGCA"
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=21)
+
+    def values(chrom, strand, seq, rng, rate):
+        length = match_lengths(seq, cand)
+        out = np.full(len(seq), np.nan)
+        for lo, hi, fold in ((3, 7, 8.0), (8, 99, 10.0)):
+            p = np.flatnonzero((length >= lo) & (length <= hi))
+            p = p[p >= 1]
+            out[p - 1] = rng.poisson(fold * rate[p - 1])
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=22)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=flat"])
+    report = capsys.readouterr().out
+    top = rows[0]
+    assert top["candidate"] == cand and top["orientation"] == "same"
+    assert float(top["kmer_z"]) >= 6 and float(top["ratio_ge5"]) >= 5
+    assert float(top["capped_ge8"]) >= 5  # not a hot locus
+    assert float(top["rise"]) < 2
+    assert "flat across lengths" in top["call_check"] and "hot locus" not in top["call_check"]
+    assert "No candidate looks like an artifact source" in report
+    # With the rise check off, it would be called.
+    run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=flat", "--min-rise", "0", "--min-ci-lower", "0"])
+    assert "Likely artifact source: " + cand in capsys.readouterr().out
+
+
+def test_genome_wide_spike_is_called_with_robust_stats(tmp_path, capsys):
+    """Mispriming: ~1x at 3 matching bases, rising steeply with length, at sites all over the genome."""
+    cand = "TGGAATTCTCGGGTGC"
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=31)
+
+    def values(chrom, strand, seq, rng, rate):
+        length = match_lengths(seq, cand)
+        out = np.full(len(seq), np.nan)
+        for lo, hi, fold in ((4, 4, 2.0), (5, 5, 4.0), (6, 7, 8.0), (8, 99, 30.0)):
+            p = np.flatnonzero((length >= lo) & (length <= hi))
+            p = p[p >= 1]
+            out[p - 1] = rng.poisson(fold * rate[p - 1])
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=32)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=ra3", "--candidate", "GCATCGTACCAGTCTA=neg"])
+    report = capsys.readouterr().out
+    assert "Likely artifact source: " + cand in report
+    top = rows[0]
+    assert top["candidate"] == cand and top["call_check"] == "pass"
+    assert float(top["capped_ge8"]) >= 5 and float(top["ci_lo_ge8"]) >= 3 and float(top["rise"]) >= 3
+    neg = next(r for r in rows if r["candidate"] == "GCATCGTACCAGTCTA" and r["orientation"] == "same")
+    assert neg["call_check"] != "pass"

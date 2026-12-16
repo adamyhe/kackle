@@ -75,7 +75,8 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   buffer → int32 counts), the metaplot sum `track_window_sums`, the motif matcher `motif_window_mask` (on `sequence_codes` base codes), and
   the adapter matchers `adapter_candidates` (pipeline) and `adapter_match_lengths` (reference), and the
   `kackle-scan` kernels: `scan_site_codes`, `scan_site_counts`, `scan_nonzero`, `scan_profile`
-  (metaplot sums), plus 2-bit genome
+  (metaplot sums), `scan_window_sweep`, `scan_hot_excess`, `scan_select_sites`,
+  `scan_bootstrap` (capping and bootstrap), plus 2-bit genome
   packing with `pack_codes` / `unpack_codes` / `n_runs` / `revcomp_codes`). No pandas, no file I/O, no Python
   objects beyond NumPy arrays — these are `@njit` compiled and must stay numba-compatible.
   **Random draws are keyed, never from `np.random`**: the correction kernels take a `key`
@@ -127,7 +128,19 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   Metaplots (`profile=True`, `--metaplots N`) sum ±`FLANK_OUT` around every candidate site
   by deepest node in an extra pass (`scan_profile`), then go up the tree like the other sums.
   The span equals the background window, so the site set doesn't change with it.
-  `tests/test_scan.py` checks every sum against a brute-force reference. Keep it exact.
+  Robust statistics: each site's artifact-base value and background mean capped at one cap
+  per run (`signal_cap`: `--cap-quantile` of nonzero per-base values and background means,
+  a first read-only pass keeping a log2 histogram; background means at every position come
+  from `scan_window_sweep`, which visits constant-sum segments, not bases). Capped sums =
+  raw sums minus `scan_hot_excess` (only bases above the cap, and positions whose background
+  mean is above it), so no per-site storage. The bootstrap (`scan_bootstrap`) reads the
+  values of each site matching >= `DEEP_LEN` (8) bases of a candidate (`SiteTree.deep`,
+  selected by `scan_select_sites`) and adds Poisson(1)-weighted capped values per replicate;
+  weights are keyed by `(boot_key(seed, chrom, strand), position, replicate)`.
+  `check_candidate` / `call_adapter` / `CallRule` hold the call (raw rule + capped ratio,
+  bootstrap lower bound and rise at >= 8; first passing candidate in rank order).
+  `tests/test_scan.py` checks every sum, capped sum and bootstrap replicate against a
+  brute-force reference. Keep it exact.
 - `bed6.py` — `read_bed6_anchors`: parses a BED6 file (plain, `.gz`, `.bz2`, `.xz`) straight
   into `{chrom: {strand: anchors}}` with numba, in parallel blocks, without a pandas table
   (`start` for plus; `end`, or `start` for `kackle-metaplot`, for minus; file order kept, so
