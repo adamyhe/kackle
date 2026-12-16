@@ -356,12 +356,16 @@ def signal_cap(pl_bw, mn_bw, chroms, quantile=CAP_QUANTILE, read_piece=1 << 24, 
     n_blocks = 4 * get_num_threads()
     hist = np.zeros(CAP_N_BINS, np.int64)
 
+    strand_pool = ThreadPoolExecutor(2)
+
     def read(item):
         chrom, length = item
-        return length, [read_nonzero(path, chrom, length, read_piece, read_jobs) for path in (pl_bw, mn_bw)]
+        futures = [strand_pool.submit(read_nonzero, path, chrom, length, read_piece, read_jobs)
+                   for path in (pl_bw, mn_bw)]
+        return length, [f.result() for f in futures]
 
     t0 = time.time()
-    with ThreadPoolExecutor(1) as prefetch:
+    with strand_pool, ThreadPoolExecutor(1) as prefetch:
         nxt = prefetch.submit(read, chroms[0]) if chroms else None
         for ci in range(len(chroms)):
             length, tracks = nxt.result()
