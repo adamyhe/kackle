@@ -971,3 +971,268 @@ def scan_profile(nz, vals, n, reverse, site, lo, hi, skips, prof_offsets, n_node
                     if lo <= p < hi and site[p] != none:
                         prof[b, s, j, site[p]] += v
     return prof
+
+
+@njit(cache=True, nogil=True, inline="always")
+def _lower_bound(a, x):
+    """Number of entries of sorted ``a`` below ``x`` (``np.searchsorted(a, x, 'left')``)."""
+    lo, hi = 0, a.shape[0]
+    while lo < hi:
+        mid = (lo + hi) >> 1
+        if a[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_window_sweep(nz, csum, glo, ghi, flank_in, flank_out, cap, hist, bin_lo, bins_per_octave,
+                      n_blocks, hot_pos, hot_excess):
+    """Background-window sums of a sparse track at every position, by constant segments.
+
+    ``nz`` are a track's sorted nonzero positions and ``csum`` the cumulative sum
+    of their values (``csum[i]`` = sum of the first i). The window of position
+    g is ``[g - flank_out, g - flank_in] U [g + flank_in, g + flank_out]``
+    (``kackle-scan``'s background), and its mean the sum over ``2 * (flank_out -
+    flank_in + 1)`` bases. The sum only changes at ``nz -/+ flank_out`` and
+    ``nz -/+ (flank_in - 1)``-type breakpoints, so the sweep visits segments of
+    equal sum, not bases, in ``n_blocks`` parallel position blocks of ``[glo, ghi)``.
+
+    - ``hist`` (length > 0): adds each segment's length to the log2 bin of
+      its nonzero mean (``floor(log2(mean) * bins_per_octave) - bin_lo``, clamped).
+    - ``cap`` > 0: counts positions whose mean exceeds ``cap``; with
+      ``hot_pos`` sized to that count, a second sweep also fills ``hot_pos`` /
+      ``hot_excess`` (position, mean - cap) in position order.
+
+    Returns the count of positions with mean > ``cap`` (0 without a cap).
+    """
+    width = 2.0 * (flank_out - flank_in + 1)
+    n_bins = hist.shape[0]
+    fill = hot_pos.shape[0] > 0
+    span = max(ghi - glo, 0)
+    step = (span + n_blocks - 1) // n_blocks if span > 0 else 1
+    block_hist = np.zeros((n_blocks, n_bins), np.int64)
+    counts = np.zeros(n_blocks, np.int64)
+    offs = np.zeros(n_blocks, np.int64)
+    m = nz.shape[0]
+    for phase in range(2 if fill else 1):
+        if phase == 1:
+            total = 0
+            for b in range(n_blocks):
+                offs[b] = total
+                total += counts[b]
+        for b in prange(n_blocks):
+            g0 = glo + b * step
+            g1 = min(ghi, g0 + step)
+            if g0 >= g1:
+                continue
+            # Pointers: i1 = #nz < g - flank_out, i2 = #nz < g - flank_in + 1,
+            # i3 = #nz < g + flank_in, i4 = #nz < g + flank_out + 1.
+            i1 = _lower_bound(nz, g0 - flank_out)
+            i2 = _lower_bound(nz, g0 - flank_in + 1)
+            i3 = _lower_bound(nz, g0 + flank_in)
+            i4 = _lower_bound(nz, g0 + flank_out + 1)
+            g = g0
+            c = 0
+            k = offs[b]
+            while g < g1:
+                # Next position where a pointer moves (nz[i] reaches the window edge).
+                nxt = g1
+                if i1 < m:
+                    nxt = min(nxt, nz[i1] + flank_out + 1)
+                if i2 < m:
+                    nxt = min(nxt, nz[i2] + flank_in)
+                if i3 < m:
+                    nxt = min(nxt, nz[i3] - flank_in + 1)
+                if i4 < m:
+                    nxt = min(nxt, nz[i4] - flank_out)
+                nxt = max(nxt, g + 1)
+                mean = (csum[i2] - csum[i1] + csum[i4] - csum[i3]) / width
+                if mean > 0.0:
+                    seg = min(nxt, g1) - g
+                    if n_bins > 0 and phase == 0:
+                        j = int(math.floor(math.log2(mean) * bins_per_octave)) - bin_lo
+                        j = min(max(j, 0), n_bins - 1)
+                        block_hist[b, j] += seg
+                    if cap > 0.0 and mean > cap:
+                        if phase == 0:
+                            c += seg
+                        else:
+                            for x in range(g, g + seg):
+                                hot_pos[k] = x
+                                hot_excess[k] = mean - cap
+                                k += 1
+                g = nxt
+                while i1 < m and nz[i1] < g - flank_out:
+                    i1 += 1
+                while i2 < m and nz[i2] < g - flank_in + 1:
+                    i2 += 1
+                while i3 < m and nz[i3] < g + flank_in:
+                    i3 += 1
+                while i4 < m and nz[i4] < g + flank_out + 1:
+                    i4 += 1
+            if phase == 0:
+                counts[b] = c
+    for b in range(n_blocks):
+        for j in range(n_bins):
+            hist[j] += block_hist[b, j]
+    total = 0
+    for b in range(n_blocks):
+        total += counts[b]
+    return total
+
+
+@njit(nogil=True, cache=True)
+def scan_hot_excess(
+    nz, vals, n, reverse, site, node_kmer, lo, hi, offsets, skips, cap, hot_pos, hot_excess,
+    n_kmer, n_nodes, none, do_kmers,
+):
+    """What capping takes off :func:`scan_nonzero`'s sums, for capped sums by subtraction.
+
+    Capping a site's artifact-base value (or background mean) at ``cap`` takes
+    ``value - cap`` off its sums when the value is above ``cap``, and nothing
+    otherwise, so capped sums are the raw sums minus these excesses, which come
+    only from the few bases above the cap. Signal: each nonzero base above
+    ``cap`` (``nz``, ``vals``), at every k-mer offset and candidate artifact
+    base it is. Background: ``hot_pos`` (genome positions whose background
+    mean is above ``cap``, from :func:`scan_window_sweep`) and ``hot_excess``
+    (mean - cap), at the artifact base of each site. Same conventions and
+    return layout as :func:`scan_nonzero`, without the block axis.
+    """
+    n_off = offsets.shape[0]
+    n_skip = skips.shape[0]
+    kart = np.zeros((n_kmer, n_off))
+    kbg = np.zeros(n_kmer)
+    dart = np.zeros((n_skip, n_nodes))
+    dbg = np.zeros((n_skip, n_nodes))
+    for i in range(nz.shape[0]):
+        v = vals[i]
+        if not v > cap:
+            continue
+        e = v - cap
+        q = n - 1 - nz[i] if reverse else nz[i]
+        if do_kmers:
+            for j in range(n_off):
+                p = q - offsets[j]
+                if lo <= p < hi and site[p] != none:
+                    c = node_kmer[site[p]]
+                    if c >= 0:
+                        kart[c, j] += e
+        for s in range(n_skip):
+            p = q + 1 + skips[s]
+            if lo <= p < hi and site[p] != none:
+                dart[s, site[p]] += e
+    for i in range(hot_pos.shape[0]):
+        t = n - 1 - hot_pos[i] if reverse else hot_pos[i]
+        e = hot_excess[i]
+        if do_kmers:
+            p = t + 1
+            if lo <= p < hi and site[p] != none:
+                c = node_kmer[site[p]]
+                if c >= 0:
+                    kbg[c] += e
+        for s in range(n_skip):
+            p = t + 1 + skips[s]
+            if lo <= p < hi and site[p] != none:
+                dbg[s, site[p]] += e
+    return kart, kbg, dart, dbg
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_select_sites(site, keep, lo, hi, none, n_blocks):
+    """Positions p in ``[lo, hi)`` whose deepest node has ``keep[node] >= 0``, in order."""
+    span = max(hi - lo, 0)
+    step = (span + n_blocks - 1) // n_blocks if span > 0 else 1
+    counts = np.zeros(n_blocks, np.int64)
+    for b in prange(n_blocks):
+        c = 0
+        for p in range(lo + b * step, min(hi, lo + (b + 1) * step)):
+            node = site[p]
+            if node != none and keep[node] >= 0:
+                c += 1
+        counts[b] = c
+    offs = np.zeros(n_blocks + 1, np.int64)
+    for b in range(n_blocks):
+        offs[b + 1] = offs[b] + counts[b]
+    out = np.empty(offs[n_blocks], np.int64)
+    for b in prange(n_blocks):
+        k = offs[b]
+        for p in range(lo + b * step, min(hi, lo + (b + 1) * step)):
+            node = site[p]
+            if node != none and keep[node] >= 0:
+                out[k] = p
+                k += 1
+    return out
+
+
+#: Poisson(1) CDF, for bootstrap weights (P(K > 12) < 1e-10).
+_POISSON1_CDF = np.cumsum(np.array([math.exp(-1.0) / math.factorial(i) for i in range(13)]))
+
+
+@njit(nogil=True, cache=True, inline="always")
+def _site_values(nz, vals, csum, g, flank_in, flank_out, width, cap):
+    """Artifact-base value at genome position g and its background mean, each capped (cap <= 0: none)."""
+    m = nz.shape[0]
+    j = _lower_bound(nz, g)
+    a = vals[j] if j < m and nz[j] == g else 0.0
+    b = (csum[_lower_bound(nz, g - flank_in + 1)] - csum[_lower_bound(nz, g - flank_out)]
+         + csum[_lower_bound(nz, g + flank_out + 1)] - csum[_lower_bound(nz, g + flank_in)]) / width
+    if cap > 0.0:
+        a = min(a, cap)
+        b = min(b, cap)
+    return a, b
+
+
+@njit(parallel=True, nogil=True, cache=True)
+def scan_bootstrap(
+    nz0, vals0, csum0, nz1, vals1, csum1, n, reverse, pos, site, keep, skips, flank_in, flank_out, cap, key,
+    boot_art, boot_bg,
+):
+    """Poisson-bootstrap sums of capped values over the sites at ``pos``.
+
+    Each site (position p on one sequence strand) gets weight ``w_r`` ~
+    Poisson(1) in replicate r, a function of ``(key, p, r)`` only, so the
+    weights don't depend on threads or chromosome order. Its artifact-base
+    value (base ``p - 1 - skip``) and background mean (as in
+    :func:`scan_nonzero`), each capped at ``cap`` (``cap <= 0`` = no cap), are
+    read from both sparse tracks: track 0 (``nz0``, ``vals0``, ``csum0`` =
+    cumulative sum, length m + 1) is the sequence strand's own (orientation
+    0, same), track 1 the other (orientation 1). ``w_r`` times them is added
+    to ``boot_art[r, o, s, keep[site[p]]]`` and ``boot_bg`` for every skip s.
+    """
+    n_sites = pos.shape[0]
+    n_skip = skips.shape[0]
+    n_rep = boot_art.shape[0]
+    width = 2.0 * (flank_out - flank_in + 1)
+    art = np.zeros((n_sites, 2, n_skip))
+    bg = np.zeros((n_sites, 2, n_skip))
+    live = np.zeros(n_sites, np.bool_)
+    for i in prange(n_sites):
+        for s in range(n_skip):
+            t = pos[i] - 1 - skips[s]
+            g = n - 1 - t if reverse else t
+            a0, b0 = _site_values(nz0, vals0, csum0, g, flank_in, flank_out, width, cap)
+            a1, b1 = _site_values(nz1, vals1, csum1, g, flank_in, flank_out, width, cap)
+            art[i, 0, s] = a0
+            bg[i, 0, s] = b0
+            art[i, 1, s] = a1
+            bg[i, 1, s] = b1
+            if a0 > 0.0 or b0 > 0.0 or a1 > 0.0 or b1 > 0.0:
+                live[i] = True
+    cdf = _POISSON1_CDF
+    for r in prange(n_rep):
+        for i in range(n_sites):
+            if not live[i]:
+                continue
+            u = keyed_uniform(key, pos[i], r)
+            w = 0
+            while w < cdf.shape[0] - 1 and u > cdf[w]:
+                w += 1
+            if w == 0:
+                continue
+            d = keep[site[pos[i]]]
+            for o in range(2):
+                for s in range(n_skip):
+                    boot_art[r, o, s, d] += w * art[i, o, s]
+                    boot_bg[r, o, s, d] += w * bg[i, o, s]
