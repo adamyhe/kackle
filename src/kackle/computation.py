@@ -663,6 +663,80 @@ def adapter_candidates(sequence, adapter, min_match, skip=0, reverse=False):
     return starts, lengths
 
 
+@njit(cache=True)
+def adapter_class_ids(lengths):
+    """Map ``(n, budgets)`` adapter match lengths to 10 mutually exclusive calibration classes.
+
+    Exact (0-mismatch) classes: 0=``3/0``, 1=``4/0``, 2=``5/0``, 3=``6/0``,
+    4=``7/0``, 5=``8-9/0``, 6=``10+/0``. One-mismatch classes (with shorter
+    exact prefix): 7=``5-7/1``, 8=``8-9/1``, 9=``10+/1``.
+    """
+    n = lengths.shape[0]
+    has_mm1 = lengths.shape[1] > 1
+    out = np.empty(n, dtype=np.int8)
+    for i in range(n):
+        l0 = lengths[i, 0]
+        l1 = lengths[i, 1] if has_mm1 else l0
+        if l0 >= 10:
+            out[i] = 6
+        elif l1 >= 10:
+            out[i] = 9
+        elif l0 >= 8:
+            out[i] = 5
+        elif l1 >= 8:
+            out[i] = 8
+        elif l0 == 7:
+            out[i] = 4
+        elif l0 == 6:
+            out[i] = 3
+        elif l0 == 5:
+            out[i] = 2
+        elif l0 == 4:
+            out[i] = 1
+        elif l0 == 3:
+            out[i] = 0
+        else:
+            out[i] = 7
+    return out
+
+
+@njit(cache=True)
+def adapter_class_sums(signal, anchors, class_ids, source, offset, cap):
+    """Accumulate raw and per-site-capped artifact/flank sums per calibration class.
+
+    ``anchors`` are genomic anchor coordinates (plus: window start; minus:
+    window start + adapter length). ``offset`` is 1 for ``"+"`` and 0 for
+    ``"-"``, so the artifact base is ``anchor - offset``. Returns
+    ``(sum_v, sum_mu, sum_v_cap, sum_mu_cap, counts)`` over the 10 classes.
+    """
+    sv = np.zeros(10, dtype=np.float64)
+    sm = np.zeros(10, dtype=np.float64)
+    svc = np.zeros(10, dtype=np.float64)
+    smc = np.zeros(10, dtype=np.float64)
+    cnt = np.zeros(10, dtype=np.int64)
+    length = signal.shape[0]
+    denom = float(2 * source - 1)
+    for i in range(anchors.shape[0]):
+        anchor = anchors[i]
+        lo = anchor - source
+        hi = anchor + source
+        if lo < 0 or hi > length:
+            continue
+        idx = anchor - offset
+        v = float(signal[idx])
+        tot = 0.0
+        for j in range(lo, hi):
+            tot += float(signal[j])
+        mu = (tot - v) / denom
+        c = class_ids[i]
+        cnt[c] += 1
+        sv[c] += v
+        sm[c] += mu
+        svc[c] += v if v < cap else cap
+        smc[c] += mu if mu < cap else cap
+    return sv, sm, svc, smc, cnt
+
+
 # ---------------------------------------------------------------------------
 # Motif matching
 # ---------------------------------------------------------------------------

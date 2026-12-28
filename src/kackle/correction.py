@@ -35,7 +35,7 @@ from kackle.computation import (
     correct_kmers,
     float_to_counts,
 )
-from kackle.adapter import AdapterSiteProvider, parse_min_match, parse_tiers
+from kackle.adapter import AdapterSiteProvider, calibrate_adapter, parse_min_match, parse_tiers
 from kackle.motifs import FastaMotifSiteProvider
 from kackle.motifs import fasta_chrom_names
 from kackle.motifs import parse_motif_spec
@@ -334,16 +334,18 @@ def _correct_strand_signal(
     del raw
     if pass_thresholds is not None:
         # One combined pass (adapter mode): every array is a threshold tier.
-        starts = np.concatenate([np.asarray(a, dtype=np.int32) for a in anchor_arrays])
-        thresholds = np.concatenate(
-            [np.full(len(a), t, dtype=np.float64) for a, t in zip(anchor_arrays, pass_thresholds)]
-        )
+        # Tiers with a non-finite fold threshold (e.g. skipped classes under
+        # auto-calibration) are left out.
         tier_min = pass_min_reads or (None,) * len(anchor_arrays)
-        site_min = np.concatenate([
-            np.full(len(a), min_reads if m is None else m, dtype=np.int64)
-            for a, m in zip(anchor_arrays, tier_min)
-        ])
-        if starts.shape[0]:
+        active = [
+            (np.asarray(a, dtype=np.int32), t, min_reads if m is None else m)
+            for a, t, m in zip(anchor_arrays, pass_thresholds, tier_min)
+            if np.isfinite(t) and len(a) > 0
+        ]
+        if active:
+            starts = np.concatenate([a for a, _, _ in active])
+            thresholds = np.concatenate([np.full(len(a), t, dtype=np.float64) for a, t, _ in active])
+            site_min = np.concatenate([np.full(len(a), m, dtype=np.int64) for a, _, m in active])
             values = correct_adapter_sites(
                 values, starts, thresholds, source, strand, site_min,
                 draw_key(seed, chrom, strand, 0), start,
@@ -1183,16 +1185,19 @@ def parse_args():
     )
     parser.add_argument(
         "--adapter-tiers",
-        metavar="LEN[/MAXMM][:FOLD[:MINREADS]][,...]",
-        default="3/0,4/0:7,8:5,10:3",
+        metavar="auto|LEN[/MAXMM][:FOLD[:MINREADS]][,...]",
+        default="auto",
         help=(
-            "Fold thresholds by match: a site matching at least LEN adapter "
-            "bases (mismatched bases count toward LEN), with at most MAXMM "
-            "mismatches if given, qualifies for FOLD (empty or missing: "
-            "--threshold). A site is flagged at the lowest FOLD it qualifies "
-            "for; sites that qualify for none use --threshold and "
-            "--adapter-base-min-reads. MINREADS, if given, replaces "
-            "--min-reads for that tier's sites. Empty for no tiers."
+            "Fold thresholds by match. 'auto' (default) measures per-class "
+            "enrichment directly from the input bigWigs, skips unenriched "
+            "classes (< 1.5x), and calibrates fold thresholds and min-reads "
+            "per class (preserving single reads on short/medium matches). "
+            "Or pass explicit tiers (e.g. '3/0,4/0:7,8:5,10:3'): a site "
+            "matching at least LEN adapter bases (mismatched bases count "
+            "toward LEN), with at most MAXMM mismatches if given, qualifies "
+            "for FOLD (empty or missing: --threshold); the lowest qualifying "
+            "FOLD wins and sites matching no tier use --threshold and "
+            "--adapter-base-min-reads. Empty for no tiers."
         ),
     )
     parser.add_argument(
@@ -1419,16 +1424,30 @@ def run_correction():
         )
     motif_site_provider = None
     if args.adapter is not None:
+        auto_tiers = args.adapter_tiers.strip().lower() == "auto"
         motif_site_provider = AdapterSiteProvider(
             args.fasta,
             args.adapter,
             min_match=parse_min_match(args.adapter_min_match),
-            tiers=parse_tiers(args.adapter_tiers),
+            tiers=() if auto_tiers else parse_tiers(args.adapter_tiers),
             threshold=args.threshold,
             base_min_reads=args.adapter_base_min_reads,
             both_strands=not args.only_positive_strand,
             site_cache_dir=args.site_cache,
         )
+        if auto_tiers:
+            motif_site_provider, calib = calibrate_adapter(
+                motif_site_provider,
+                {"+": args.in_pl_bw, "-": args.in_mn_bw},
+                chrom_sizes,
+                source=args.source,
+                chrom_workers=chrom_workers,
+                numba_threads=numba_threads,
+                default_min_reads=args.min_reads,
+                verbose=args.verbose,
+            )
+            if args.verbose:
+                print(calib.format_report())
     elif args.fasta:
         motif_specs = args.motif or DEFAULT_MOTIFS
         bed6_fnames = (
