@@ -132,18 +132,23 @@ kackle -i plus.bw -I minus.bw -f genome.fa -o out.plus.bw -O out.minus.bw -c chr
   they aren't compared and don't count toward match lengths (in
   `--adapter-min-match` or `--adapter-tiers`). If your reads keep the UMI
   instead, pass the adapter without the `N`s.
-- Stronger look-alikes are flagged at lower fold thresholds
-  (`--adapter-tiers`, `LEN[/MAXMM][:FOLD[:MINREADS]]`, default
+- By default (`--adapter-tiers auto`), kackle measures per-site-capped
+  artifact/flank enrichment directly from the input bigWigs across 10 match
+  classes (`3/0`..`10+/0`, `5-7/1`, `8-9/1`, `10+/1`), skips any class below
+  1.5× (so clean tracks pass through untouched and mildly affected tracks don't
+  over-correct short classes), and assigns per-class fold thresholds and minimum
+  read counts (`min_reads = 1` on rare `≥ 8`-bp matches at ≥ 10× enrichment,
+  `min_reads ≥ 2` on shorter/medium classes). `-v` prints the calibrated tiers
+  and per-class enrichments.
+- Explicit fixed tiers can be passed instead
+  (`--adapter-tiers LEN[/MAXMM][:FOLD[:MINREADS]]`, e.g. the 0.4.0 fixed tiers
   `3/0,4/0:7,8:5,10:3`): exact matches of 3 bases (bare TGG) at `-r`, of 4 or
   more at 7x, any match of 8 or more at 5x, 10 or more at 3x. Mismatched bases
   count toward the length, and a site takes the lowest fold it qualifies for.
   A tier without a FOLD uses `-r`; an optional `:MINREADS` gives a tier its
-  own minimum artifact-base count instead of `--min-reads`.
-- Sites that qualify for no tier (with the defaults: 5–7-base matches with a
-  mismatch) are flagged at `-r` and only with at least 2 reads at the
-  artifact base (`--adapter-base-min-reads`). Their single reads are mostly
-  not artifacts: correcting them all pulled these sites to about half their
-  flank on 6 PRO-seq samples, and not correcting them left about 1.7x.
+  own minimum artifact-base count instead of `--min-reads`. With explicit tiers,
+  sites that qualify for no tier are flagged at `-r` and only with at least 2
+  reads at the artifact base (`--adapter-base-min-reads`).
 - The screen has two stages, both on the input: a plain screen, then a
   rescreen whose background also leaves out the artifact bases flagged in the
   first stage, so a nearby spike can't hide a site. The result doesn't depend
@@ -187,6 +192,10 @@ percentile of the track's nonzero per-base values and background means:
 - rise ≥ 3 (`--min-rise`): capped ratio at ≥ 8 bases over capped ratio at exactly 3 bases.
   Mispriming is about 1× at 3 matching bases and climbs steeply with each one; enrichment
   that's the same 3–4× at every length is sequence context (`flat across lengths`).
+- homopolymer prefix check: candidates starting with a ≥ 5-base homopolymer run (such as
+  poly-A/T tails) must also hold up and rise ≥ 1.5× past the homopolymer (`L ≥ H + 1`),
+  rejecting genomic poly-A/T tract artifacts (`homopolymer prefix`) while keeping genuine
+  oligo(dT)-fused RT primers.
 
 The cap is one value per run, the same for every candidate, k-mer and orientation. A per-candidate
 cap over each candidate's own sites (which include its spikes) comes out higher, so strong

@@ -695,8 +695,10 @@ def adapter_class_ids(lengths):
             out[i] = 1
         elif l0 == 3:
             out[i] = 0
-        else:
+        elif l1 >= 5:
             out[i] = 7
+        else:
+            out[i] = -1
     return out
 
 
@@ -729,6 +731,8 @@ def adapter_class_sums(signal, anchors, class_ids, source, offset, cap):
             tot += float(signal[j])
         mu = (tot - v) / denom
         c = class_ids[i]
+        if c < 0:
+            continue
         cnt[c] += 1
         sv[c] += v
         sm[c] += mu

@@ -7,6 +7,15 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+Adds `kackle-scan` for identifying mispriming adapters from bigWig tracks,
+and switches `--adapter` mode to per-library empirically calibrated tiers
+(`--adapter-tiers auto`, now the default). Motif-pass (`-k` / `-b`) output
+is unchanged from 0.4.0; `--adapter` output changes under the default
+`--adapter-tiers auto` (pass `--adapter-tiers 3/0,4/0:7,8:5,10:3` to restore
+the 0.4.0 fixed tiers).
+
 ### Added
 
 - `kackle-scan` (experimental) checks a track for mispriming artifacts and names the likely
@@ -21,20 +30,50 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
   genome 2-bit packed (`GenomeCache` in `kackle.site_cache`, about 0.75 GB for hg38) so later
   runs skip parsing the FASTA. A whole-genome hg38 scan takes about 30 s on 16 threads at
   about 2 GB, or about 19 s with a warm cache.
-- `kackle-scan` robust statistics against hot loci and sequence context. Each site's
-  artifact-base value and background mean are capped at a quantile of the track's nonzero
-  per-base values and background means (`--cap-quantile`, default 0.999, from one extra read
-  of the bigWigs; `0` = no cap). Capped sums are the raw sums minus what capping takes off,
-  which only the bases and positions above the cap contribute, so they need no per-site
-  storage. A Poisson bootstrap over sites matching ≥ 8 bases (`--bootstrap N`, default 200,
-  `--bootstrap-seed`) gives the capped ratio's 95% interval. New columns, after the old ones:
-  capped ratios by match length, `capped_ge5`/`capped_ge8`, the capped 5′ k-mer ratio and z,
-  `rise` (capped ≥ 8 over capped 3 bases), `ci_lo_ge8`/`ci_hi_ge8` and `call_check`; the
-  k-mer table gets the capped ratio and z at the artifact base.
+- `kackle-scan` robust statistics against hot loci, sequence context, and homopolymer tracts.
+  Each site's artifact-base value and background mean are capped at a quantile of the track's
+  nonzero per-base values and background means (`--cap-quantile`, default 0.999, from one
+  extra read of the bigWigs; `0` = no cap). Capped sums are the raw sums minus what capping
+  takes off, which only the bases and positions above the cap contribute, so they need no
+  per-site storage. A Poisson bootstrap over sites matching ≥ 8 bases (`--bootstrap N`,
+  default 200, `--bootstrap-seed`) gives the capped ratio's 95% interval. New columns, after
+  the old ones: capped ratios by match length, `capped_ge5`/`capped_ge8`, the capped 5′ k-mer
+  ratio and z, `rise` (capped ≥ 8 over capped 3 bases), `ci_lo_ge8`/`ci_hi_ge8` and
+  `call_check`; the k-mer table gets the capped ratio and z at the artifact base.
   The call now also needs, at ≥ 8 matching bases, a capped ratio ≥ 5 (`--min-capped-ratio`),
-  a bootstrap lower bound ≥ 3 (`--min-ci-lower`) and a rise ≥ 3 (`--min-rise`), and it takes
-  the best-ranked candidate that passes rather than only the top one. The report says why
-  each listed candidate is or isn't called (`hot locus`, `flat across lengths`, ...).
+  a bootstrap lower bound ≥ 3 (`--min-ci-lower`), a rise ≥ 3 (`--min-rise`), and—for
+  candidates starting with a ≥ 5-bp homopolymer (`HOMOPOLYMER_PREFIX_MIN`)—enrichment that
+  holds up and rises ≥ 1.5× past the homopolymer (`L ≥ H + 1`, fixing #31 where genomic
+  poly-A/T tracts triggered `FlowCell1`/`FlowCell2` false positives while still retaining
+  genuine oligo(dT)-fused RT primers). It takes the best-ranked candidate that passes rather
+  than only the top one, and reports why each listed candidate is or isn't called
+  (`hot locus`, `flat across lengths`, `homopolymer prefix`, ...).
+- **Per-library empirical tier calibration for `--adapter` (`--adapter-tiers auto`, now the
+  default)**: `calibrate_adapter()` (`kackle.adapter`, backed by `adapter_class_ids` /
+  `adapter_class_sums` in `kackle.computation`) measures per-site-capped artifact/flank
+  enrichment across 10 mutually exclusive match classes (`3/0`, `4/0`, `5/0`, `6/0`, `7/0`,
+  `8-9/0`, `10+/0`, `5-7/1`, `8-9/1`, `10+/1`) directly from the input bigWigs before
+  correction and derives per-class `(fold, min_reads)` rules (`calibrate_tiers_from_enrichment`,
+  `CalibrationResult.format_report()` with `-v`):
+  - Classes below 1.5× capped enrichment (or without a 3σ excess over at least 10 expected
+    background counts) are skipped altogether (`base_threshold = inf`), so clean tracks pass
+    through untouched and mild libraries stop over-correcting short exact/1-mismatch classes.
+  - Rare long matches (`L ≥ 8`) use `min_reads = 1` starting at ≥ 10× enrichment (fold 6× for
+    10–30×, 4× for 30–100×, 3× for ≥ 100×); shorter/medium classes (`L ≤ 7`, `5–7/1`) always
+    keep `min_reads ≥ 2` so sparse gene-body single reads are preserved.
+  - Streams bigWigs in 16 Mb chunks (`CALIBRATION_CHUNK_SIZE`) and reuses `--site-cache`,
+    keeping peak RSS at 1.15–2.12 GB on hg38/mm10 (within 0.26–0.42 GB of 0.4.0); clean tracks
+    finish ~15% faster than 0.4.0 because screening is skipped.
+
+### Changed
+
+- `--adapter-tiers` now defaults to `auto` instead of `3/0,4/0:7,8:5,10:3`. Pass explicit
+  tiers (e.g. `--adapter-tiers 3/0,4/0:7,8:5,10:3`) to use fixed thresholds.
+
+### Fixed
+
+- `tests/test_site_cache.py`: bump file mtime when mutating a copied FASTA in place so coarse
+  Linux filesystem timestamps don't hit the stat memo.
 
 ## [0.4.0] - 2026-12-06
 
@@ -349,7 +388,8 @@ nearby flagged sites are no longer corrupted by parallel races. Pass
   sequential motif passes (`TGG:0` then `TGGAA:1` by default), and numba
   correction kernels.
 
-[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/adamyhe/kackle/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/adamyhe/kackle/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/adamyhe/kackle/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/adamyhe/kackle/compare/v0.1.0...v0.2.0

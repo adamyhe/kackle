@@ -1436,6 +1436,7 @@ def run_correction():
             site_cache_dir=args.site_cache,
         )
         if auto_tiers:
+            _prepare_site_cache(motif_site_provider.prepare_site_cache, chroms, args.verbose)
             motif_site_provider, calib = calibrate_adapter(
                 motif_site_provider,
                 {"+": args.in_pl_bw, "-": args.in_mn_bw},
