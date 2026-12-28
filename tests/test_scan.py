@@ -460,3 +460,90 @@ def test_genome_wide_spike_is_called_with_robust_stats(tmp_path, capsys):
     assert float(top["capped_ge8"]) >= 5 and float(top["ci_lo_ge8"]) >= 3 and float(top["rise"]) >= 3
     neg = next(r for r in rows if r["candidate"] == "GCATCGTACCAGTCTA" and r["orientation"] == "same")
     assert neg["call_check"] != "pass"
+
+
+def test_homopolymer_prefix_tract_is_not_called(tmp_path, capsys):
+    """Poly-T tract enrichment rising with T length must not call FlowCell1 (T10 + AATGAT)."""
+    cand = "TTTTTTTTTTAATGAT"
+    rng = np.random.default_rng(41)
+    # Plant 80 T_10+ tracts: half terminate in A (matching L>=11) and half continue as T_12..15 (exact L=10).
+    plant = []
+    for k in range(80):
+        pos = 1000 + k * 4500
+        if k % 2 == 0:
+            plant.append(("chr1", pos, "TTTTTTTTTTAATGAT"))
+        else:
+            plant.append(("chr1", pos, "TTTTTTTTTTTTTTT" + "C"))
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=41, plant=plant)
+
+    def values(chrom, strand, seq, rng, rate):
+        # Signal rises purely with poly-T tract length (independent of bases after T).
+        t_len = match_lengths(seq, "T" * 16)
+        out = np.full(len(seq), np.nan)
+        for lo, hi, fold in ((5, 7, 6.0), (8, 9, 8.0), (10, 10, 10.0), (11, 99, 40.0)):
+            p = np.flatnonzero((t_len >= lo) & (t_len <= hi))
+            p = p[p >= 1]
+            out[p - 1] = rng.poisson(fold * rate[p - 1])
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=42)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=FlowCell1"])
+    report = capsys.readouterr().out
+    top = next(r for r in rows if r["candidate"] == cand and r["orientation"] == "same")
+    assert float(top["kmer_z"]) >= 6 and float(top["ratio_ge5"]) >= 5
+    assert float(top["capped_ge8"]) >= 5 and float(top["rise"]) >= 3
+    assert "homopolymer prefix" in top["call_check"]
+    assert "No candidate looks like an artifact source" in report
+
+
+def test_homopolymer_prefix_flat_plateau_is_not_called(tmp_path, capsys):
+    """Poly-T enrichment that plateaus at 12x regardless of the 11th base is still rejected."""
+    cand = "TTTTTTTTTTAATGAT"
+    plant = []
+    for k in range(80):
+        pos = 1000 + k * 4500
+        plant.append(("chr1", pos, "TTTTTTTTTTAATGAT" if k % 2 == 0 else "TTTTTTTTTTCGGCTA"))
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=51, plant=plant)
+
+    def values(chrom, strand, seq, rng, rate):
+        t_len = match_lengths(seq, "T" * 10)
+        out = np.full(len(seq), np.nan)
+        for lo, hi, fold in ((5, 7, 6.0), (8, 9, 8.0), (10, 99, 12.0)):
+            p = np.flatnonzero((t_len >= lo) & (t_len <= hi))
+            p = p[p >= 1]
+            out[p - 1] = rng.poisson(fold * rate[p - 1])
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=52)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=FlowCell1"])
+    report = capsys.readouterr().out
+    top = next(r for r in rows if r["candidate"] == cand and r["orientation"] == "same")
+    assert float(top["capped_ge8"]) >= 5 and float(top["rise"]) >= 3
+    assert "does not rise past homopolymer" in top["call_check"]
+    assert "No candidate looks like an artifact source" in report
+
+
+def test_homopolymer_prefix_real_adapter_is_called(tmp_path, capsys):
+    """A genuine adapter with a homopolymer prefix still passes when enrichment rises past it."""
+    cand = "TTTTTTTTTTAATGAT"
+    plant = []
+    for k in range(80):
+        pos = 1000 + k * 4500
+        plant.append(("chr1", pos, "TTTTTTTTTTAATGAT" if k % 2 == 0 else "TTTTTTTTTTCGGCTA"))
+    fasta, seqs = uniform_genome(tmp_path, SIZES, seed=61, plant=plant)
+
+    def values(chrom, strand, seq, rng, rate):
+        length = match_lengths(seq, cand)
+        out = np.full(len(seq), np.nan)
+        for lo, hi, fold in ((5, 7, 6.0), (8, 10, 8.0), (11, 99, 40.0)):
+            p = np.flatnonzero((length >= lo) & (length <= hi))
+            p = p[p >= 1]
+            out[p - 1] = rng.poisson(fold * rate[p - 1])
+        return out
+
+    paths = write_signal(tmp_path, SIZES, seqs, values, seed=62)
+    rows = run_cli(tmp_path, paths, fasta, ["--candidate", f"{cand}=FlowCell1"])
+    report = capsys.readouterr().out
+    top = next(r for r in rows if r["candidate"] == cand and r["orientation"] == "same")
+    assert top["call_check"] == "pass"
+    assert "Likely artifact source: " + cand in report

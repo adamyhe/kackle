@@ -98,6 +98,12 @@ DEEP_LEN = 8
 CALL_MIN_CAPPED = 5.0
 CALL_MIN_CI_LOWER = 3.0
 CALL_MIN_RISE = 3.0
+#: Leading homopolymer run length at which robust checks also require
+#: enrichment to hold up and rise past the homopolymer (at >= H + 1 bases by
+#: at least ``HOMOPOLYMER_MIN_PAST_RISE`` over exact length H), separating
+#: sequence-specific mispriming from genomic poly-A/T tract effects.
+HOMOPOLYMER_PREFIX_MIN = 5
+HOMOPOLYMER_MIN_PAST_RISE = 1.5
 #: Per-site cap: this quantile of the nonzero per-base signal values and
 #: background-window means, pooled over both strands and all positions.
 CAP_QUANTILE = 0.999
@@ -124,6 +130,17 @@ def kmer_code(seq):
     for base in seq:
         code = code * 4 + "ACGT".index(base)
     return code
+
+
+def homopolymer_prefix_len(seq):
+    """Length of the leading single-base homopolymer run in ``seq``."""
+    if not seq:
+        return 0
+    first = seq[0]
+    h = 1
+    while h < len(seq) and seq[h] == first:
+        h += 1
+    return h
 
 
 @dataclass(frozen=True)
@@ -739,7 +756,11 @@ def candidate_table(result, min_sites=1000):
             at_least, at_least_c = _at_least(art, bg), _at_least(art_c, bg_c)
             by_length_c = _ratio(art_c, bg_c)
             n = len(cand.prefix)
+            h = homopolymer_prefix_len(cand.prefix)
             capped_ge8 = at_least_c[DEEP_LEN] if n >= DEEP_LEN else np.nan
+            capped_past_homopolymer = (
+                at_least_c[h + 1] if h >= HOMOPOLYMER_PREFIX_MIN and h < n else np.nan
+            )
             ci_lo = ci_hi = np.nan
             if boot and n >= DEEP_LEN:
                 reps = _ratio(result.cand_boot_signal[:, o, i], result.cand_boot_background[:, o, i])
@@ -755,6 +776,7 @@ def candidate_table(result, min_sites=1000):
                 kmer_ratio_capped=krc, kmer_z_capped=kzc,
                 capped_ge5=at_least_c[5] if n >= 5 else np.nan, capped_ge8=capped_ge8,
                 capped_by_length=by_length_c, rise=rise, ci_lo=ci_lo, ci_hi=ci_hi,
+                homopolymer_len=h, capped_past_homopolymer=capped_past_homopolymer,
             ))
     rows.sort(key=lambda r: -np.nan_to_num(r["kmer_z"], nan=-np.inf))
     return rows
@@ -780,7 +802,11 @@ def check_candidate(row, rule=CallRule(), robust=True):
     ``min_capped`` (else one or a few hot loci made the pooled ratio),
     bootstrap 95% lower bound >= ``min_ci_lower``, and rise >= ``min_rise``
     (else the enrichment is flat across match lengths: sequence context, not
-    mispriming). Candidates shorter than ``DEEP_LEN`` get the raw rule only; a
+    mispriming). Candidates starting with a homopolymer run of at least
+    ``HOMOPOLYMER_PREFIX_MIN`` bases (e.g. ``FlowCell1``'s 10-T spacer) must
+    also hold up (capped ratio >= ``min_capped``) and rise past the homopolymer
+    (at >= H + 1 bases) so genomic poly-A/T tracts are not miscalled as
+    adapters. Candidates shorter than ``DEEP_LEN`` get the raw rule only; a
     missing interval (no bootstrap) skips its check. ``robust`` False: the raw
     rule only.
     """
@@ -803,6 +829,29 @@ def check_candidate(row, rule=CallRule(), robust=True):
                    f"lower bound < {rule.min_ci_lower:g}")
     if rule.min_rise > 0 and not rise >= rule.min_rise:
         out.append(f"flat across lengths: rise {rise:.2f} (capped >= {DEEP_LEN} / 3 bases) < {rule.min_rise:g}")
+    prefix = row["candidate"].prefix
+    h = row.get("homopolymer_len", homopolymer_prefix_len(prefix))
+    if h >= HOMOPOLYMER_PREFIX_MIN:
+        base = prefix[0]
+        if h >= len(prefix):
+            if rule.min_rise > 0:
+                out.append(
+                    f"homopolymer prefix ({h} {base}s): no sequence past homopolymer to separate from tract effect"
+                )
+        else:
+            past = row.get("capped_past_homopolymer", np.nan)
+            at_h = row["capped_by_length"][h] if h < len(row["capped_by_length"]) else np.nan
+            if rule.min_capped > 0 and not past >= rule.min_capped:
+                out.append(
+                    f"homopolymer prefix ({h} {base}s): capped ratio {past:.2f} past homopolymer "
+                    f"(>= {h + 1} bases) < {rule.min_capped:g}"
+                )
+            if rule.min_rise > 0 and np.isfinite(at_h) and at_h > 0 and not past >= HOMOPOLYMER_MIN_PAST_RISE * at_h:
+                out.append(
+                    f"homopolymer prefix ({h} {base}s): capped ratio does not rise past homopolymer "
+                    f"({at_h:.2f} at {h} bases vs {past:.2f} at >= {h + 1}, "
+                    f"ratio {past / at_h:.2f} < {HOMOPOLYMER_MIN_PAST_RISE:g})"
+                )
     return out
 
 
