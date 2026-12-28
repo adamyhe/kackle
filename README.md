@@ -8,7 +8,7 @@ Kmer Artifact Correction (KACkle) -- A small python utility for eliminating k-me
 
 ## Installation
 
-Requires Python 3.10 or newer (tested on 3.10-3.14).
+Requires Python 3.11 or newer (tested on 3.11-3.15).
 
 Install with `pip`:
 
