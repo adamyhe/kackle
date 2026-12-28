@@ -144,7 +144,7 @@ by match class instead. `4/0:5` goes further (exact TGGA 1.00, TGGAA 1.14;
 TGG metaplot 0.79–0.90); without an artifact-free library we can't tell
 whether that over-corrects, so the default stops at 7×.
 
-Done in 0.5.0:
+Done in 0.4.0:
 
 - Per-library empirical tier calibration (`--adapter-tiers auto`, now the
   default; `calibrate_adapter()` in `kackle.adapter`) measures capped
