@@ -364,17 +364,18 @@ def _enrichment_to_rule(enrichment, is_long, min_enrichment, default_min_reads):
         return 15.0, max(3, default_min_reads)
     if enrichment < 10.0:
         return 10.0, max(2, default_min_reads)
-    if enrichment < 30.0:
-        return 7.0, max(2, default_min_reads)
     if is_long:
         if enrichment >= 100.0:
             return 3.0, max(1, default_min_reads)
-        if enrichment >= 50.0:
+        if enrichment >= 30.0:
             return 4.0, max(1, default_min_reads)
-        return 5.0, max(2, default_min_reads)
-    # Short/medium classes (L <= 7, 5-7/1) stay strictly above 4.0x and keep
-    # min_reads >= 2 so sparse gene-body single reads are never wiped out and
-    # long >= 8 classes (4.0 / 3.0) always win without fold ties.
+        return 6.0, max(1, default_min_reads)
+    # Short/medium classes (L <= 7, 5-7/1) keep min_reads >= 2 so sparse
+    # gene-body single reads are never wiped out, and stay strictly above
+    # the corresponding long-class fold thresholds (7.0 vs 6.0, 5.0 vs 4.0,
+    # 4.5 vs 3.0) so long >= 8 tiers always win without fold ties.
+    if enrichment < 30.0:
+        return 7.0, max(2, default_min_reads)
     if enrichment >= 100.0:
         return 4.5, max(2, default_min_reads)
     return 5.0, max(2, default_min_reads)

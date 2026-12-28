@@ -430,6 +430,11 @@ def test_calibrate_tiers_from_enrichment_maps_classes_and_skips_clean():
     tiers_mr2, _ = calibrate_tiers_from_enrichment(severe_e, default_min_reads=2)
     assert all(t[3] >= 2 for t in tiers_mr2)
 
+    # Mild/sparse track where L>=8 sits at 10-30x still gets min_reads=1 at 8+
+    mild_e = np.array([1.0, 1.2, 2.0, 4.0, 8.0, 15.0, 25.0, 0.9, 6.0, 12.0])
+    mild_tiers, _ = calibrate_tiers_from_enrichment(mild_e)
+    assert format_tiers(mild_tiers) == "5/0:15:3,6/0:10:2,8/0:6:1,8/1:10:2,10/1:6:1"
+
 
 def test_calibrate_adapter_leaves_clean_track_untouched(tmp_path):
     """A clean sparse track gets no active tiers and is returned unchanged."""
