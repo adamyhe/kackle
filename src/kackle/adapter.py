@@ -19,11 +19,18 @@ work unchanged. ``pass_thresholds`` tells the correction pipeline to screen
 all tiers together in one pass (:func:`kackle.computation.correct_adapter_sites`).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
 
-from kackle.computation import adapter_candidates, sequence_codes
+from kackle.bigwig import read_chrom_values
+from kackle.computation import (
+    adapter_candidates,
+    adapter_class_ids,
+    adapter_class_sums,
+    sequence_codes,
+)
 from kackle.motifs import MotifSpec, thread_fasta
 from kackle.site_cache import CachedSitesMixin
 
@@ -260,7 +267,10 @@ class AdapterSiteProvider(CachedSitesMixin):
 
     def _split(self, starts, lengths):
         tier = self._tier_of(lengths)
-        return [starts[tier == i] for i in range(len(self.motif_specs))]
+        out = [starts[tier == i] for i in range(len(self.motif_specs))]
+        if not np.isfinite(self.threshold):
+            out[0] = np.empty(0, dtype=np.int64)
+        return out
 
     def starts_for_region(self, chrom, start, end, strands=None):
         """Sites whose window starts in ``[start, end)``, one dict per tier."""
@@ -305,3 +315,295 @@ class AdapterSiteProvider(CachedSitesMixin):
     def starts_for_chrom(self, chrom, strands=None):
         """Sites of the whole chromosome, one ``{strand: starts}`` dict per tier."""
         return self.starts_for_region(chrom, 0, 1 << 62, strands)
+
+
+# ---------------------------------------------------------------------------
+# Per-library empirical tier calibration
+# ---------------------------------------------------------------------------
+
+#: Mutually exclusive match classes measured by :func:`calibrate_adapter`.
+CALIBRATION_CLASSES = (
+    "3/0", "4/0", "5/0", "6/0", "7/0", "8-9/0", "10+/0",
+    "5-7/1", "8-9/1", "10+/1",
+)
+#: Minimum capped class enrichment before a match class is screened at all.
+CALIBRATION_MIN_ENRICHMENT = 1.5
+#: Minimum summed capped flank background for a rare long class to stand on its
+#: own; below this, long classes (>= 8 bp) inherit the pooled >= 8 capped ratio.
+CALIBRATION_MIN_BG = 10.0
+#: Quantile of nonzero values used as the per-site cap during calibration.
+CALIBRATION_CAP_QUANTILE = 0.999
+#: Floor on the calibration per-site cap so sparse tracks still separate spikes.
+CALIBRATION_CAP_MIN = 5.0
+#: Chunk size (bp) for streaming bigWig reads during calibration (keeps peak RAM ~1-2 GB).
+CALIBRATION_CHUNK_SIZE = 1 << 24
+
+_EXACT_CLASS_SPEC = ((0, 3), (1, 4), (2, 5), (3, 6), (4, 7), (5, 8), (6, 10))
+_MM1_CLASS_SPEC = ((7, 5), (8, 8), (9, 10))
+_LONG_CLASSES = frozenset((5, 6, 8, 9))
+
+
+def format_tiers(tiers):
+    """Format normalized tiers as a ``--adapter-tiers`` string."""
+    parts = []
+    for length, max_mm, fold, min_reads in normalize_tiers(tiers):
+        head = str(length) if max_mm is None else f"{length}/{max_mm}"
+        f_str = "" if fold is None else f"{fold:g}"
+        if min_reads is not None:
+            parts.append(f"{head}:{f_str}:{min_reads}")
+        elif fold is not None:
+            parts.append(f"{head}:{f_str}")
+        else:
+            parts.append(head)
+    return ",".join(parts)
+
+
+def _enrichment_to_rule(enrichment, is_long, min_enrichment, default_min_reads):
+    """Map one class's capped enrichment to ``(fold, min_reads)`` or ``None`` (skip)."""
+    if not np.isfinite(enrichment) or enrichment < min_enrichment:
+        return None
+    if enrichment < 3.0:
+        return 15.0, max(3, default_min_reads)
+    if enrichment < 10.0:
+        return 10.0, max(2, default_min_reads)
+    if is_long:
+        if enrichment >= 100.0:
+            return 3.0, max(1, default_min_reads)
+        if enrichment >= 30.0:
+            return 4.0, max(1, default_min_reads)
+        return 6.0, max(1, default_min_reads)
+    # Short/medium classes (L <= 7, 5-7/1) keep min_reads >= 2 so sparse
+    # gene-body single reads are never wiped out, and stay strictly above
+    # the corresponding long-class fold thresholds (7.0 vs 6.0, 5.0 vs 4.0,
+    # 4.5 vs 3.0) so long >= 8 tiers always win without fold ties.
+    if enrichment < 30.0:
+        return 7.0, max(2, default_min_reads)
+    if enrichment >= 100.0:
+        return 4.5, max(2, default_min_reads)
+    return 5.0, max(2, default_min_reads)
+
+
+def calibrate_tiers_from_enrichment(
+    enrichment,
+    min_enrichment=CALIBRATION_MIN_ENRICHMENT,
+    default_min_reads=1,
+):
+    """Derive ``(tiers, base_threshold)`` from the 10-class capped enrichment array.
+
+    Classes below ``min_enrichment`` are omitted and ``base_threshold`` is set
+    to ``np.inf`` so unenriched match classes are skipped altogether. Within
+    each mismatch track (0-mm and 1-mm), only tiers that strictly lower the
+    fold threshold over shorter prefixes are emitted, matching
+    :meth:`AdapterSiteProvider._tier_of`'s lowest-fold rule.
+    """
+    tiers = []
+    for specs, max_mm in ((_EXACT_CLASS_SPEC, 0), (_MM1_CLASS_SPEC, 1)):
+        best_fold = np.inf
+        for class_idx, min_len in specs:
+            rule = _enrichment_to_rule(
+                float(enrichment[class_idx]),
+                class_idx in _LONG_CLASSES,
+                min_enrichment,
+                default_min_reads,
+            )
+            if rule is None:
+                continue
+            fold, mr = rule
+            if fold < best_fold:
+                tiers.append((min_len, max_mm, fold, mr))
+                best_fold = fold
+    return normalize_tiers(tiers), float(np.inf)
+
+
+@dataclass(frozen=True)
+class CalibrationResult:
+    """Empirical per-class artifact enrichment and the calibrated tiers derived from it."""
+
+    enrichment_capped: np.ndarray
+    enrichment_raw: np.ndarray
+    sites: np.ndarray
+    cap: float
+    tiers: tuple
+    base_threshold: float
+
+    def format_report(self):
+        """Human-readable summary of per-class enrichment and calibrated tiers."""
+        lines = [f"Calibrated adapter tiers (cap={self.cap:.4g}): {format_tiers(self.tiers) or '(none; track clean)'}"]
+        parts = []
+        for name, ec, er, n in zip(
+            CALIBRATION_CLASSES, self.enrichment_capped, self.enrichment_raw, self.sites
+        ):
+            if n == 0:
+                continue
+            ec_s = f"{ec:.2f}x" if np.isfinite(ec) else "nan"
+            er_s = f"{er:.2f}x" if np.isfinite(er) else "nan"
+            parts.append(f"{name}={ec_s} (raw {er_s}, n={int(n):,})")
+        lines.append("  Per-class enrichment: " + ", ".join(parts))
+        return "\n".join(lines)
+
+
+def _provider_tables_for_chrom(provider, chrom, length):
+    """``[(strand, {"starts": int64, "lengths": int8})]`` for a whole chromosome."""
+    return _provider_tables_for_region(provider, chrom, 0, length, STRANDS)
+
+
+def _provider_tables_for_region(provider, chrom, start, end, strands):
+    """``[(strand, {"starts": int64, "lengths": int8})]`` for windows starting in ``[start, end)``."""
+    cache = getattr(provider, "_site_cache", None)
+    if cache is not None and cache.has(chrom):
+        return cache.region(chrom, int(start), int(end), strands)
+    found = provider._candidates(chrom, int(start), int(end), strands)
+    return [(s, {"starts": found[s][0], "lengths": found[s][1]}) for s in strands]
+
+
+def calibrate_adapter(
+    provider,
+    in_bw_fnames,
+    chrom_sizes,
+    source=10,
+    chrom_workers=1,
+    numba_threads=1,
+    min_enrichment=CALIBRATION_MIN_ENRICHMENT,
+    default_min_reads=1,
+    chunk_size=CALIBRATION_CHUNK_SIZE,
+    verbose=False,
+):
+    """Measure per-class enrichment on ``in_bw_fnames`` and return ``(calibrated_provider, result)``.
+
+    Streams bigWigs in ``chunk_size`` pieces (default 16 Mb) so peak memory stays
+    bounded regardless of chromosome length or worker count, and reuses
+    ``provider``'s site cache (populating any missing chromosomes once so
+    subsequent correction hits the cache).
+    """
+    chrom_sizes = [(c, int(n)) for c, n in chrom_sizes]
+    chroms = [c for c, _ in chrom_sizes]
+    provider.prepare_site_cache(chroms, verbose=verbose)
+
+    read_jobs = max(1, int(numba_threads or 1))
+    workers = max(1, min(int(chrom_workers or 1), len(chrom_sizes) or 1))
+    strands = STRANDS if provider.both_strands else ("+",)
+    k_len = len(provider.adapter)
+    src = int(source)
+    piece = int(chunk_size) if chunk_size else (1 << 60)
+
+    # Pass 1: estimate per-site cap from subsampled nonzero values (streamed in chunks).
+    def _sample_nz(item):
+        chrom, length = item
+        out = []
+        for s in strands:
+            for lo in range(0, length, piece):
+                hi = min(length, lo + piece)
+                v = read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs, start=lo, end=hi)
+                if s == "-":
+                    np.abs(v, out=v)
+                nz = v[v > 0]
+                if nz.size:
+                    out.append(nz[:: max(1, nz.size // 10_000)] if nz.size > 10_000 else nz)
+        return out
+
+    if workers > 1:
+        with ThreadPoolExecutor(workers) as pool:
+            nested = list(pool.map(_sample_nz, chrom_sizes))
+    else:
+        nested = [_sample_nz(item) for item in chrom_sizes]
+    samples = [arr for sub in nested for arr in sub]
+    cap = (
+        float(max(CALIBRATION_CAP_MIN, np.quantile(np.concatenate(samples), CALIBRATION_CAP_QUANTILE)))
+        if samples
+        else float(CALIBRATION_CAP_MIN)
+    )
+
+    # Pass 2: accumulate raw & capped artifact/flank sums per match class in chunks.
+    def _chrom_sums(item):
+        chrom, length = item
+        sv = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
+        sm = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
+        svc = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
+        smc = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
+        cnt = np.zeros(len(CALIBRATION_CLASSES), dtype=np.int64)
+        for lo in range(0, length, piece):
+            hi = min(length, lo + piece)
+            sig_lo = max(0, lo - src)
+            sig_hi = min(length, hi + src)
+            for s in strands:
+                # Select sites whose anchor falls in [lo, hi) (partitioning the chrom exactly).
+                w_lo = lo if s == "+" else max(0, lo - k_len)
+                w_hi = hi if s == "+" else max(0, hi - k_len)
+                if w_hi <= w_lo:
+                    continue
+                tables = _provider_tables_for_region(provider, chrom, w_lo, w_hi, (s,))
+                cols = dict(tables)[s]
+                starts = cols["starts"].astype(np.int64, copy=False)
+                if starts.size == 0:
+                    continue
+                anchors = starts if s == "+" else starts + k_len
+                cls = adapter_class_ids(cols["lengths"])
+                sig = read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs, start=sig_lo, end=sig_hi)
+                if s == "-":
+                    np.abs(sig, out=sig)
+                a_sv, a_sm, a_svc, a_smc, a_cnt = adapter_class_sums(
+                    sig, anchors - sig_lo, cls, src, 1 if s == "+" else 0, cap
+                )
+                sv += a_sv
+                sm += a_sm
+                svc += a_svc
+                smc += a_smc
+                cnt += a_cnt
+        return sv, sm, svc, smc, cnt
+
+    if workers > 1:
+        with ThreadPoolExecutor(workers) as pool:
+            parts = list(pool.map(_chrom_sums, chrom_sizes))
+    else:
+        parts = [_chrom_sums(item) for item in chrom_sizes]
+
+    sv = sum((p[0] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))
+    sm = sum((p[1] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))
+    svc = sum((p[2] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))
+    smc = sum((p[3] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))
+    cnt = sum((p[4] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.int64))
+
+    enr_cap = np.where(smc > 0, svc / np.where(smc > 0, smc, 1.0), np.nan)
+    enr_raw = np.where(sm > 0, sv / np.where(sm > 0, sm, 1.0), np.nan)
+
+    # Rare long classes (>= 8 bp) with tiny background inherit pooled >= 8 ratio.
+    # Require >= CALIBRATION_MIN_BG expected background and a >= 3-sigma excess
+    # above background before activating a class, so small-sample noise on tiny
+    # or clean tracks never triggers spurious tiers.
+    ge8_v = float(sum(svc[i] for i in _LONG_CLASSES))
+    ge8_m = float(sum(smc[i] for i in _LONG_CLASSES))
+    enr_ge8 = (
+        ge8_v / ge8_m
+        if ge8_m >= CALIBRATION_MIN_BG and ge8_v >= ge8_m + 3.0 * np.sqrt(ge8_m)
+        else np.nan
+    )
+    enr_policy = np.full(len(CALIBRATION_CLASSES), np.nan, dtype=np.float64)
+    for i in range(len(CALIBRATION_CLASSES)):
+        if smc[i] >= CALIBRATION_MIN_BG:
+            if svc[i] >= smc[i] + 3.0 * np.sqrt(smc[i]):
+                enr_policy[i] = enr_cap[i]
+        elif i in _LONG_CLASSES and np.isfinite(enr_ge8):
+            enr_policy[i] = enr_ge8
+
+    tiers, base_thr = calibrate_tiers_from_enrichment(
+        enr_policy, min_enrichment=min_enrichment, default_min_reads=default_min_reads
+    )
+    calibrated = AdapterSiteProvider(
+        provider.fasta_fname,
+        provider.adapter,
+        min_match=provider.min_match,
+        tiers=tiers,
+        threshold=base_thr,
+        base_min_reads=provider.base_min_reads,
+        both_strands=provider.both_strands,
+        site_cache_dir=provider.site_cache_dir,
+    )
+    result = CalibrationResult(
+        enrichment_capped=enr_cap,
+        enrichment_raw=enr_raw,
+        sites=cnt,
+        cap=cap,
+        tiers=tiers,
+        base_threshold=base_thr,
+    )
+    return calibrated, result

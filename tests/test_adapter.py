@@ -9,6 +9,9 @@ from kackle.adapter import (
     AdapterSiteProvider,
     IUPAC,
     adapter_masks,
+    calibrate_adapter,
+    calibrate_tiers_from_enrichment,
+    format_tiers,
     parse_min_match,
     parse_tiers,
 )
@@ -401,9 +404,147 @@ def test_cli_rejects_bad_adapter_combinations(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", base + ["-f", "g", "--adapter", ADAPTER])
     args = cli.parse_args()
     assert args.resample == "base"
-    assert parse_tiers(args.adapter_tiers) == parse_tiers("3/0,4/0:7,8:5,10:3")
+    assert args.adapter_tiers == "auto"
     assert args.adapter_base_min_reads == 2 and args.min_reads == 1
+    monkeypatch.setattr("sys.argv", base + ["-f", "g", "--adapter", ADAPTER, "--adapter-tiers", "3/0,4/0:7,8:5,10:3"])
+    assert parse_tiers(cli.parse_args().adapter_tiers) == parse_tiers("3/0,4/0:7,8:5,10:3")
     monkeypatch.setattr("sys.argv", base + ["-f", "g"])
     assert cli.parse_args().resample == "base"
     monkeypatch.setattr("sys.argv", base + ["-f", "g", "--resample", "window"])
     assert cli.parse_args().resample == "window"
+
+
+def test_calibrate_tiers_from_enrichment_maps_classes_and_skips_clean():
+    # Completely clean track -> no tiers, base_threshold = inf (all skipped)
+    clean_e = np.array([0.8, 1.0, 1.1, 0.9, 1.2, 1.0, 1.1, 0.9, 1.0, 1.0])
+    tiers, base_thr = calibrate_tiers_from_enrichment(clean_e)
+    assert tiers == ()
+    assert not np.isfinite(base_thr)
+
+    # Severe track with clean 3/0 and 5-7/1, enriched 4/0..10+/0 and 8+/1
+    severe_e = np.array([1.1, 5.0, 20.0, 60.0, 150.0, 400.0, 900.0, 1.2, 70.0, 200.0])
+    tiers, base_thr = calibrate_tiers_from_enrichment(severe_e)
+    assert not np.isfinite(base_thr)
+    assert format_tiers(tiers) == "4/0:10:2,5/0:7:2,6/0:5:2,7/0:4.5:2,8/0:3:1,8/1:4:1,10/1:3:1"
+    # Respects default_min_reads floor when user passes --min-reads 2
+    tiers_mr2, _ = calibrate_tiers_from_enrichment(severe_e, default_min_reads=2)
+    assert all(t[3] >= 2 for t in tiers_mr2)
+
+    # Mild/sparse track where L>=8 sits at 10-30x still gets min_reads=1 at 8+
+    mild_e = np.array([1.0, 1.2, 2.0, 4.0, 8.0, 15.0, 25.0, 0.9, 6.0, 12.0])
+    mild_tiers, _ = calibrate_tiers_from_enrichment(mild_e)
+    assert format_tiers(mild_tiers) == "5/0:15:3,6/0:10:2,8/0:6:1,8/1:10:2,10/1:6:1"
+
+
+def test_calibrate_adapter_leaves_clean_track_untouched(tmp_path):
+    """A clean sparse track gets no active tiers and is returned unchanged."""
+    fasta, seq = adapter_rich_genome(tmp_path, size=40_000, seed=10)
+    chrom_sizes = [("chr1", len(seq))]
+    rng = np.random.default_rng(11)
+    inputs = {}
+    for s, sign in (("+", 1.0), ("-", -1.0)):
+        vals = rng.poisson(0.08, size=len(seq))
+        pos = np.flatnonzero(vals)
+        inputs[s] = tmp_path / f"clean{s}.bw"
+        write_bigwig(pd.DataFrame({"chrom": "chr1", "start": pos, "end": pos + 1, "value": sign * vals[pos]}),
+                     inputs[s], chrom_sizes)
+
+    base = AdapterSiteProvider(fasta, ADAPTER)
+    calib_provider, res = calibrate_adapter(base, inputs, chrom_sizes)
+    assert res.tiers == ()
+    assert not np.isfinite(calib_provider.threshold)
+    assert "track clean" in res.format_report()
+    out = {s: tmp_path / f"out{s}.bw" for s in "+-"}
+    cli.correct_bigwigs(inputs, out, chrom_sizes, motif_site_provider=calib_provider, chunk_size=5_000, verbose=False)
+    for s in "+-":
+        assert np.array_equal(read_chrom_values(out[s], "chr1"), np.abs(read_chrom_values(inputs[s], "chr1")))
+
+
+def test_calibrate_adapter_skips_clean_short_matches_and_corrects_long_spikes(tmp_path):
+    """Spikes only at >= 6-bp matches: 3/0 & 4/0 are skipped (real peaks spared), >= 6-bp spikes removed."""
+    fasta, seq = adapter_rich_genome(tmp_path, size=80_000, seed=21)
+    chrom_sizes = [("chr1", len(seq))]
+    base = AdapterSiteProvider(fasta, ADAPTER)
+    rng = np.random.default_rng(22)
+
+    inputs = {}
+    planted_long = {}
+    planted_short_real = {}
+    for s, sign in (("+", 1.0), ("-", -1.0)):
+        found = base._candidates("chr1", 0, len(seq), (s,))
+        starts, lengths = found[s]
+        art = starts - 1 if s == "+" else starts + len(ADAPTER)
+        ok = (art >= 20) & (art < len(seq) - 20)
+        art, lengths = art[ok], lengths[ok]
+        vals = rng.poisson(0.2, size=len(seq)).astype(np.int32)
+        # Plant strong spikes ONLY at exact >= 6-bp matches
+        long_art = art[lengths[:, 0] >= 6]
+        assert long_art.size >= 30
+        vals[long_art] = 40
+        planted_long[s] = long_art
+        # Plant a few genuine biological peaks (25 reads) at bare 3/0 sites (not enriched overall)
+        bare3 = art[(lengths[:, 0] == 3) & (lengths[:, 1] < 5)]
+        short_peaks = bare3[:: max(1, bare3.size // 5)][:5]
+        vals[short_peaks] = 25
+        planted_short_real[s] = short_peaks
+        pos = np.flatnonzero(vals)
+        inputs[s] = tmp_path / f"mix{s}.bw"
+        write_bigwig(pd.DataFrame({"chrom": "chr1", "start": pos, "end": pos + 1, "value": sign * vals[pos]}),
+                     inputs[s], chrom_sizes)
+
+    calib_provider, res = calibrate_adapter(base, inputs, chrom_sizes)
+    # 3/0 and 4/0 should NOT be in calibrated tiers; >= 6-bp matches should be active
+    assert not any(t[0] <= 4 and t[1] == 0 for t in res.tiers)
+    assert any(t[0] >= 6 for t in res.tiers)
+
+    outs = {}
+    for label, cs in (("whole", 0), ("chunked", 10_000)):
+        outs[label] = {s: tmp_path / f"{label}{s}.bw" for s in "+-"}
+        cli.correct_bigwigs(inputs, outs[label], chrom_sizes, motif_site_provider=calib_provider,
+                            chunk_size=cs, verbose=False, seed=42)
+    for s in "+-":
+        assert outs["chunked"][s].read_bytes() == outs["whole"][s].read_bytes()
+        got = np.abs(read_chrom_values(outs["whole"][s], "chr1"))
+        # Genuine peaks at unenriched 3/0 sites are completely preserved
+        assert np.all(got[planted_short_real[s]] == 25)
+        # Enriched >= 6-bp spikes are crushed
+        assert got[planted_long[s]].mean() < 2.0
+
+
+def test_calibrate_adapter_chunked_matches_whole_and_cached(tmp_path):
+    """Chunked streaming calibration matches whole-chrom calibration bit-for-bit, with or without site cache."""
+    fasta, seq = adapter_rich_genome(tmp_path, size=40_000, seed=31)
+    chrom_sizes = [("chr1", len(seq))]
+    base_uncached = AdapterSiteProvider(fasta, ADAPTER)
+    rng = np.random.default_rng(32)
+
+    inputs = {}
+    for s, sign in (("+", 1.0), ("-", -1.0)):
+        found = base_uncached._candidates("chr1", 0, len(seq), (s,))
+        starts, lengths = found[s]
+        art = starts - 1 if s == "+" else starts + len(ADAPTER)
+        ok = (art >= 20) & (art < len(seq) - 20)
+        art, lengths = art[ok], lengths[ok]
+        vals = rng.poisson(0.15, size=len(seq)).astype(np.int32)
+        # Plant spikes on BOTH strands, with stronger signal on minus strand to verify minus-strand cache lookup.
+        vals[art[lengths[:, 0] >= 6]] = 50 if s == "-" else 20
+        pos = np.flatnonzero(vals)
+        inputs[s] = tmp_path / f"chk{s}.bw"
+        write_bigwig(pd.DataFrame({"chrom": "chr1", "start": pos, "end": pos + 1, "value": sign * vals[pos]}),
+                     inputs[s], chrom_sizes)
+
+    cache_dir = tmp_path / "site_cache"
+    base_cached = AdapterSiteProvider(fasta, ADAPTER, site_cache_dir=str(cache_dir))
+
+    _, ref = calibrate_adapter(base_uncached, inputs, chrom_sizes, chunk_size=0)
+    for label, prov, cs in (
+        ("chunked_uncached", base_uncached, 7_500),
+        ("whole_cached", base_cached, 0),
+        ("chunked_cached", base_cached, 7_500),
+    ):
+        _, res = calibrate_adapter(prov, inputs, chrom_sizes, chunk_size=cs)
+        assert np.array_equal(res.sites, ref.sites), label
+        assert np.allclose(res.enrichment_raw, ref.enrichment_raw, equal_nan=True, rtol=1e-12, atol=1e-12), label
+        assert np.allclose(res.enrichment_capped, ref.enrichment_capped, equal_nan=True, rtol=1e-12, atol=1e-12), label
+        assert res.tiers == ref.tiers, label
+        assert res.base_threshold == ref.base_threshold, label
