@@ -174,9 +174,30 @@ relative to the mean 20 to 50 bases away on both sides:
   `--candidate SEQ[=NAME]`. Leading `N`s mark a junction UMI. A causal adapter's enrichment
   keeps rising with match length. A chance 5-mer hit falls away.
 
-The report names the likely source if its 5′ 5-mer has z ≥ 6, its enrichment is at least 5×
-at sites matching ≥ 5 bases, and it doesn't fall from 5 to 8 bases. If it names one, correct
-with `kackle ... -f genome.fa --adapter SEQ`.
+The report names the likely source if it passes a raw rule and three robust checks. Raw rule,
+on sums pooled over all sites: its 5′ 5-mer has z ≥ 6, its enrichment is at least 5× at sites
+matching ≥ 5 bases, and it doesn't fall from 5 to 8 bases. Robust checks, at sites matching
+≥ 8 bases, with each site's artifact-base value and background mean capped at the 99.9th
+percentile of the track's nonzero per-base values and background means:
+
+- capped ratio ≥ 5 (`--min-capped-ratio`). One or a few very highly covered sites (snRNA or
+  rRNA ends, say) can make a pooled ratio of hundreds that vanishes with capping (`hot locus`).
+- lower end of its bootstrap 95% interval ≥ 3 (`--min-ci-lower`; `--bootstrap N` replicates,
+  default 200, Poisson weights per site).
+- rise ≥ 3 (`--min-rise`): capped ratio at ≥ 8 bases over capped ratio at exactly 3 bases.
+  Mispriming is about 1× at 3 matching bases and climbs steeply with each one; enrichment
+  that's the same 3–4× at every length is sequence context (`flat across lengths`).
+
+The cap is one value per run, the same for every candidate, k-mer and orientation. A per-candidate
+cap over each candidate's own sites (which include its spikes) comes out higher, so strong
+adapters' capped ratios here are lower than with such a cap (e.g. 37× instead of 72× for one
+PRO-seq library), still far above 5.
+
+`0` turns a check off, and `--cap-quantile 0` turns capping off (capped columns equal the
+raw ones). Candidates are tried in rank order, so one that a hot locus put on top doesn't
+hide a causal adapter below it. Candidates shorter than 8 bases get the raw rule only. The
+report and the `call_check` column say why each candidate is or isn't called. If it names
+one, correct with `kackle ... -f genome.fa --adapter SEQ`.
 
 On six CD4 T-cell PRO-seq samples it named the TruSeq small-RNA 3′ adapter
 (`TGGAATTCTCGG…`): 99–148× at TGGAA (z 13–15) and 530–835× at sites matching ≥ 8 bases.
@@ -184,9 +205,13 @@ No other candidate had z above 4.5. After kackle's correction, the same candidat
 1.7×.
 
 Outputs:
-- `PREFIX.kmers.tsv`
-- `PREFIX.candidates.tsv`, with ratio and site count by match length
-- `PREFIX.sums.npz`, the raw sums
+- `PREFIX.kmers.tsv`; the capped ratio and z at the artifact base are the last two columns
+  (`ratio_art_capped`, `z_art_capped`)
+- `PREFIX.candidates.tsv`, with ratio and site count by match length. The robust statistics
+  come after the original columns, which keep their places: `kmer_ratio_capped`,
+  `kmer_z_capped`, `capped_ge5`, `capped_ge8`, `rise`, `ci_lo_ge8`, `ci_hi_ge8`,
+  `capped_L3` … and `call_check` (`pass`, or the reasons it isn't called)
+- `PREFIX.sums.npz`, the raw and capped sums, the cap and the bootstrap replicates
 - `PREFIX.metaplot.1.png` … (`--metaplots N`, default 3; `0` turns them off): mean signal
   ±50 bases around the top distinct candidates' sites, one line per exact match length
   (3, 4, 5, 6–7, ≥ 8), on the same and the opposite strand. Values are in
@@ -199,7 +224,12 @@ swapped strand labels.
 
 A whole-genome hg38 scan takes about 30 s on 16 threads at about 2 GB. Only the nonzero
 signal bases are visited, and bigWigs are read sparsely, both strands at once, one chromosome
-ahead. With `--genome-cache DIR` (optional) the genome is kept 2-bit packed, about 0.75 GB
+ahead. The cap needs one more pass over the bigWigs (reads only, keeping a histogram); the
+capped sums need no per-site storage, since capping only changes the few bases and positions
+above the cap, and the bootstrap only visits sites matching ≥ 8 bases of a candidate. On one hg38
+PRO-seq library (16 threads, warm genome cache) that takes the scan from 17 s to 34 s and
+from 1.9 to 2.2 GB: 14 s for the cap pass, about 3 s each for the capped sums and the
+bootstrap. `--cap-quantile 0 --bootstrap 0` gives the old time. With `--genome-cache DIR` (optional) the genome is kept 2-bit packed, about 0.75 GB
 for hg38. That skips the FASTA parse and brings later runs down to about 19 s. One cache
 serves any candidate list.
 
