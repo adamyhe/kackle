@@ -107,6 +107,8 @@ the CLIs no longer import pandas.
 
 ### Changed
 
+- **Python support**: dropped Python 3.10 (`requires-python = ">=3.11"`) and
+  added Python 3.15 (CI tested on Python 3.11–3.15).
 - **`--adapter-tiers` defaults to `auto`** (per-library empirical calibration,
   above) instead of fixed thresholds. When explicit fixed tiers are given
   (e.g. `3/0,4/0:7,8:5,10:3`), **`--adapter` needs 2 reads at sites that qualify
