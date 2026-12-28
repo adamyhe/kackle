@@ -141,7 +141,7 @@ kackle -i plus.bw -I minus.bw -f genome.fa -o out.plus.bw -O out.minus.bw -c chr
   `min_reads ≥ 2` on shorter/medium classes). `-v` prints the calibrated tiers
   and per-class enrichments.
 - Explicit fixed tiers can be passed instead
-  (`--adapter-tiers LEN[/MAXMM][:FOLD[:MINREADS]]`, e.g. the 0.4.0 fixed tiers
+  (`--adapter-tiers LEN[/MAXMM][:FOLD[:MINREADS]]`, e.g.
   `3/0,4/0:7,8:5,10:3`): exact matches of 3 bases (bare TGG) at `-r`, of 4 or
   more at 7x, any match of 8 or more at 5x, 10 or more at 3x. Mismatched bases
   count toward the length, and a site takes the lowest fold it qualifies for.

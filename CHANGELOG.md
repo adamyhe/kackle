@@ -7,14 +7,19 @@ change behavior). Planned work and known issues live in [ROADMAP.md](ROADMAP.md)
 
 ## [Unreleased]
 
-## [0.5.0] - 2026-12-28
+## [0.4.0] - 2026-12-28
 
-Adds `kackle-scan` for identifying mispriming adapters from bigWig tracks,
-and switches `--adapter` mode to per-library empirically calibrated tiers
-(`--adapter-tiers auto`, now the default). Motif-pass (`-k` / `-b`) output
-is unchanged from 0.4.0; `--adapter` output changes under the default
-`--adapter-tiers auto` (pass `--adapter-tiers 3/0,4/0:7,8:5,10:3` to restore
-the 0.4.0 fixed tiers).
+Output differs from 0.3.0 in value, not in distribution: random draws are now
+keyed by seed and position (`--seed N` makes runs reproducible), so outputs
+don't match 0.3.0 draw for draw. `--adapter` now defaults to per-library
+empirically calibrated tiers (`--adapter-tiers auto`, skipping unenriched
+classes so clean tracks pass through untouched; pass explicit tiers such as
+`--adapter-tiers 3/0,4/0:7,8:5,10:3` for fixed thresholds), and also includes
+a tier matching fix and `--adapter-base-min-reads` (default 2).
+`--resample window` output also changes with non-default `-s`/`-t`. Adds
+`kackle-scan` for identifying mispriming adapters directly from bigWig tracks.
+Runs are faster and use less memory throughout, most of all in BED6 mode, and
+the CLIs no longer import pandas.
 
 ### Added
 
@@ -62,31 +67,8 @@ the 0.4.0 fixed tiers).
     10–30×, 4× for 30–100×, 3× for ≥ 100×); shorter/medium classes (`L ≤ 7`, `5–7/1`) always
     keep `min_reads ≥ 2` so sparse gene-body single reads are preserved.
   - Streams bigWigs in 16 Mb chunks (`CALIBRATION_CHUNK_SIZE`) and reuses `--site-cache`,
-    keeping peak RSS at 1.15–2.12 GB on hg38/mm10 (within 0.26–0.42 GB of 0.4.0); clean tracks
-    finish ~15% faster than 0.4.0 because screening is skipped.
-
-### Changed
-
-- `--adapter-tiers` now defaults to `auto` instead of `3/0,4/0:7,8:5,10:3`. Pass explicit
-  tiers (e.g. `--adapter-tiers 3/0,4/0:7,8:5,10:3`) to use fixed thresholds.
-
-### Fixed
-
-- `tests/test_site_cache.py`: bump file mtime when mutating a copied FASTA in place so coarse
-  Linux filesystem timestamps don't hit the stat memo.
-
-## [0.4.0] - 2026-12-06
-
-Output differs from 0.3.0 in value, not in distribution: random draws are now
-keyed by seed and position (`--seed N` makes runs reproducible), so outputs
-don't match 0.3.0 draw for draw. `--adapter` output also changes (a tier
-matching fix, and 2 reads required at sites in no tier), as does
-`--resample window` with non-default `-s`/`-t`. Runs are faster and use less
-memory throughout, most of all in BED6 mode, and the CLIs no longer
-import pandas.
-
-### Added
-
+    keeping peak RSS at 1.15–2.12 GB on hg38/mm10; clean tracks finish ~15% faster than fixed
+    tiers because screening is skipped.
 - `--min-reads N` (`min_reads=` in `correct_bigwigs` and `kmer_resample`):
   a site is flagged only if its artifact base also has at least `N` reads.
   The default, 1, leaves output unchanged. With an empty neighborhood a
@@ -125,15 +107,17 @@ import pandas.
 
 ### Changed
 
-- **`--adapter` needs 2 reads at sites that qualify for no tier**
-  (`--adapter-base-min-reads`, default 2; `base_min_reads=` in
-  `AdapterSiteProvider`). With the default tiers these are 5–7-base matches
-  with a mismatch inside TGG, whose single reads are mostly natural signal.
-  Bare exact TGG gets its own tier, `3/0`, at `-r`, so it keeps a minimum of
-  1; the default tiers are now `3/0,4/0:7,8:5,10:3`. A tier's FOLD may be
-  left out to use `-r`. On 6 PRO-seq samples this raised the corrected
-  1-mismatch 5–7-base class from 0.45–0.50 to 0.80–0.90 of its flank, left
-  every other class unchanged, and removed about 0.26 points less signal.
+- **`--adapter-tiers` defaults to `auto`** (per-library empirical calibration,
+  above) instead of fixed thresholds. When explicit fixed tiers are given
+  (e.g. `3/0,4/0:7,8:5,10:3`), **`--adapter` needs 2 reads at sites that qualify
+  for no tier** (`--adapter-base-min-reads`, default 2; `base_min_reads=` in
+  `AdapterSiteProvider`). With those fixed tiers these are 5–7-base matches
+  with a mismatch inside TGG, whose single reads are mostly natural signal;
+  bare exact TGG gets its own tier, `3/0`, at `-r`, so it keeps a minimum of
+  1, and a tier's FOLD may be left out to use `-r`. On 6 PRO-seq samples this
+  raised the corrected 1-mismatch 5–7-base class from 0.45–0.50 to 0.80–0.90
+  of its flank, left every other class unchanged, and removed about 0.26 points
+  less signal.
 
 - **Site location is 6.6× faster in motif mode and 3.6× in `--adapter`
   mode**, with the same sites. On hg38 (PROseq_2, 16 cores, warm numba cache)
@@ -219,6 +203,8 @@ import pandas.
   machine; without `NUMBA_NUM_THREADS` set, numba then refused the thread
   count and the run failed. It now uses the CPUs the process may run on,
   capped at numba's limit.
+- `tests/test_site_cache.py`: bump file mtime when mutating a copied FASTA in
+  place so coarse Linux filesystem timestamps don't hit the stat memo.
 
 ## [0.3.0] - 2026-11-18
 
@@ -388,8 +374,7 @@ nearby flagged sites are no longer corrupted by parallel races. Pass
   sequential motif passes (`TGG:0` then `TGGAA:1` by default), and numba
   correction kernels.
 
-[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.5.0...HEAD
-[0.5.0]: https://github.com/adamyhe/kackle/compare/v0.4.0...v0.5.0
+[Unreleased]: https://github.com/adamyhe/kackle/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/adamyhe/kackle/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/adamyhe/kackle/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/adamyhe/kackle/compare/v0.1.0...v0.2.0
