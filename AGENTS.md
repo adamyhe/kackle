@@ -53,9 +53,9 @@ defaults to `TGG:0` then `TGGAA:1`), `--out-bed6-prefix` (dump generated FASTA-m
 default: a fresh seed per run), `--site-cache DIR` (FASTA mode,
 default `$KACKLE_SITE_CACHE`; see `site_cache.py`), `--adapter SEQ` (FASTA mode, replaces
 `-k`; needs `--resample base`) with `--adapter-min-match` (default `3,5`) and `--adapter-tiers`
-(`LEN[/MAXMM][:FOLD[:MINREADS]]`, default `3/0,4/0:7,8:5,10:3`; no FOLD = `-r`; MINREADS overrides
-`--min-reads` per tier) and `--adapter-base-min-reads` (default 2, for sites in no tier),
-`-v/--verbose` (progress bars).
+(`auto` default, or explicit `LEN[/MAXMM][:FOLD[:MINREADS]]`, e.g. `3/0,4/0:7,8:5,10:3`; no FOLD = `-r`;
+MINREADS overrides `--min-reads` per tier) and `--adapter-base-min-reads` (default 2, for sites in no tier),
+`-v/--verbose` (progress bars and calibration summary).
 
 `uv run python benchmarks/motif_backends.py` reproduces FASTA motif-matching backend timings.
 
@@ -95,13 +95,17 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   wanted, e.g. `--out-bed6-prefix`. A window matches when it is all A/C/G/T (any case) and within
   the Hamming distance. Keep the backends identical; that's what the tests check. All FASTA reading goes
   through `open_fasta()` (pyfaidx, `.fai` index); there is no hand-rolled FASTA parser.
-- `adapter.py` — `--adapter` mode: IUPAC adapter bitmasks, `parse_min_match` / `parse_tiers`, and
-  `AdapterSiteProvider`. It has the same `starts_for_chrom` / `starts_for_region` interface as
-  `FastaMotifSiteProvider` and returns one `{strand: starts}` dict per threshold tier, with one
-  pseudo-`MotifSpec` per tier (the full adapter, so minus anchors are `start + len(adapter)`), so
-  chunk planning and region reads work unchanged. Its `pass_thresholds` attribute tells the pipeline
-  to screen all tiers together in one pass. A site goes to the qualifying tier with the lowest fold.
-  Not supported by `kmer_resample`.
+- `adapter.py` — `--adapter` mode: IUPAC adapter bitmasks, `parse_min_match` / `parse_tiers` /
+  `format_tiers`, `AdapterSiteProvider`, and per-library empirical tier calibration
+  (`calibrate_adapter`, `calibrate_tiers_from_enrichment`, `CalibrationResult`, backed by
+  `adapter_class_ids` / `adapter_class_sums` in `computation.py`). Calibration streams bigWigs in
+  16 Mb chunks (`CALIBRATION_CHUNK_SIZE`) and reuses `--site-cache`. `AdapterSiteProvider` has the
+  same `starts_for_chrom` / `starts_for_region` interface as `FastaMotifSiteProvider` and returns
+  one `{strand: starts}` dict per threshold tier, with one pseudo-`MotifSpec` per tier (the full
+  adapter, so minus anchors are `start + len(adapter)`), so chunk planning and region reads work
+  unchanged. Its `pass_thresholds` attribute tells the pipeline to screen all tiers together in
+  one pass (skipping non-finite thresholds). A site goes to the qualifying tier with the lowest
+  fold. Not supported by `kmer_resample`.
 - `site_cache.py` — `--site-cache`: `SiteCache` stores each chromosome's located sites as `.npy`
   tables (sorted `starts` plus aligned columns, e.g. adapter match lengths) under an entry named
   by a hash of the provider's site settings, the FASTA's content hash (`fasta_fingerprint`,
@@ -138,7 +142,8 @@ outside motif windows, and isolated windows must keep their sums. It compares in
   selected by `scan_select_sites`) and adds Poisson(1)-weighted capped values per replicate;
   weights are keyed by `(boot_key(seed, chrom, strand), position, replicate)`.
   `check_candidate` / `call_adapter` / `CallRule` hold the call (raw rule + capped ratio,
-  bootstrap lower bound and rise at >= 8; first passing candidate in rank order).
+  bootstrap lower bound, rise at >= 8, and homopolymer-prefix past-rise check for >= 5-bp
+  homopolymer prefixes; first passing candidate in rank order).
   `tests/test_scan.py` checks every sum, capped sum and bootstrap replicate against a
   brute-force reference. Keep it exact.
 - `bed6.py` — `read_bed6_anchors`: parses a BED6 file (plain, `.gz`, `.bz2`, `.xz`) straight

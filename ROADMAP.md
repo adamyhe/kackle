@@ -144,26 +144,27 @@ by match class instead. `4/0:5` goes further (exact TGGA 1.00, TGGAA 1.14;
 TGG metaplot 0.79–0.90); without an artifact-free library we can't tell
 whether that over-corrects, so the default stops at 7×.
 
+Done in 0.5.0:
+
+- Per-library empirical tier calibration (`--adapter-tiers auto`, now the
+  default; `calibrate_adapter()` in `kackle.adapter`) measures capped
+  enrichment across 10 match classes directly from the input bigWigs, skips
+  unenriched classes (`< 1.5×`), and prints per-class enrichment with `-v`.
+- Validated across multiple adapters and protocols (TruSeq small-RNA `RA3`,
+  6N junction-UMI NET-seq linker, and GRO-seq Illumina P7) on 52 real
+  DBNascent pairs and multi-adapter synthetic spike-injection benchmarks.
+
 Open:
 
-- About 36k artifact reads per sample remain at exact TGGA/TGGAA sites. Some
-  of it is probably spread over many sites only a few times above
-  background, which no per-site threshold can remove cleanly.
-- Calibrate the tiers per library from the input itself, and report artifact
-  signal by match class.
+- About 36k artifact reads per sample remain at exact TGGA/TGGAA sites in
+  heavily misprimed libraries. Some of it is spread over many sites only a
+  few times above background, which no per-site threshold can remove cleanly.
 - The artifact base sits just before the look-alike in RNA orientation,
   which holds for 3'-end tracks like these. Other library layouts would need
   an option for which side the adapter is on.
-- **UMI adapters are untested on real data.** Leading `N`s are now skipped
-  (they don't count toward match length) and the artifact base is taken as
-  the base before the UMI, which assumes the UMI is trimmed from reads. That
-  geometry needs checking on a UMI library.
-- **Making `--adapter` the default.** It has been validated on one dataset
-  (6 samples, one lab, the TruSeq small-RNA adapter), and its tiers were
-  tuned on those samples. It needs a second dataset, ideally another
-  protocol or adapter, where it beats `--resample base` with TGG → TGGAA:1 by
-  the per-class measures (a UMI library would also check the `N` handling). It would also make the
-  default depend on the input mode, since BED6 (`-b`) users can't use it.
+- **Making `--adapter` the default.** It would make the default depend on the
+  input mode, since BED6 (`-b`) users can't use it, and requires knowing the
+  library's adapter (though `kackle-scan` can now detect it).
 
 ## Performance
 

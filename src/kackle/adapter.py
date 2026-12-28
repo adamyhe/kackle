@@ -551,11 +551,18 @@ def calibrate_adapter(
                 cnt += a_cnt
         return sv, sm, svc, smc, cnt
 
-    if workers > 1:
-        with ThreadPoolExecutor(workers) as pool:
-            parts = list(pool.map(_chrom_sums, chrom_sizes))
-    else:
-        parts = [_chrom_sums(item) for item in chrom_sizes]
+    from numba import config as numba_config, get_num_threads, set_num_threads
+
+    prev_threads = get_num_threads()
+    set_num_threads(min(read_jobs, numba_config.NUMBA_NUM_THREADS))
+    try:
+        if workers > 1:
+            with ThreadPoolExecutor(workers) as pool:
+                parts = list(pool.map(_chrom_sums, chrom_sizes))
+        else:
+            parts = [_chrom_sums(item) for item in chrom_sizes]
+    finally:
+        set_num_threads(prev_threads)
 
     sv = sum((p[0] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))
     sm = sum((p[1] for p in parts), np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64))

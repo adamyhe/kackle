@@ -77,7 +77,10 @@ def test_entries_follow_fasta_contents_and_site_settings(tmp_path):
     # Same length and layout, one base changed: a different entry.
     text = copy.read_text()
     i = text.index("A", 20_000)
+    st_before = copy.stat()
     copy.write_text(text[:i] + "C" + text[i + 1:])
+    # Coarse filesystem mtime ticks (~4 ms on Linux) can leave st_mtime_ns unchanged on fast in-place writes.
+    os.utime(copy, ns=(st_before.st_atime_ns, st_before.st_mtime_ns + 1_000_000_000))
     os.remove(f"{copy}.fai")
     assert motif(copy, site_cache_dir=root)._site_cache.path != path
     # Motif settings are part of the key.
