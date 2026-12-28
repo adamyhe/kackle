@@ -509,3 +509,42 @@ def test_calibrate_adapter_skips_clean_short_matches_and_corrects_long_spikes(tm
         assert np.all(got[planted_short_real[s]] == 25)
         # Enriched >= 6-bp spikes are crushed
         assert got[planted_long[s]].mean() < 2.0
+
+
+def test_calibrate_adapter_chunked_matches_whole_and_cached(tmp_path):
+    """Chunked streaming calibration matches whole-chrom calibration bit-for-bit, with or without site cache."""
+    fasta, seq = adapter_rich_genome(tmp_path, size=40_000, seed=31)
+    chrom_sizes = [("chr1", len(seq))]
+    base_uncached = AdapterSiteProvider(fasta, ADAPTER)
+    rng = np.random.default_rng(32)
+
+    inputs = {}
+    for s, sign in (("+", 1.0), ("-", -1.0)):
+        found = base_uncached._candidates("chr1", 0, len(seq), (s,))
+        starts, lengths = found[s]
+        art = starts - 1 if s == "+" else starts + len(ADAPTER)
+        ok = (art >= 20) & (art < len(seq) - 20)
+        art, lengths = art[ok], lengths[ok]
+        vals = rng.poisson(0.15, size=len(seq)).astype(np.int32)
+        # Plant spikes on BOTH strands, with stronger signal on minus strand to verify minus-strand cache lookup.
+        vals[art[lengths[:, 0] >= 6]] = 50 if s == "-" else 20
+        pos = np.flatnonzero(vals)
+        inputs[s] = tmp_path / f"chk{s}.bw"
+        write_bigwig(pd.DataFrame({"chrom": "chr1", "start": pos, "end": pos + 1, "value": sign * vals[pos]}),
+                     inputs[s], chrom_sizes)
+
+    cache_dir = tmp_path / "site_cache"
+    base_cached = AdapterSiteProvider(fasta, ADAPTER, site_cache_dir=str(cache_dir))
+
+    _, ref = calibrate_adapter(base_uncached, inputs, chrom_sizes, chunk_size=0)
+    for label, prov, cs in (
+        ("chunked_uncached", base_uncached, 7_500),
+        ("whole_cached", base_cached, 0),
+        ("chunked_cached", base_cached, 7_500),
+    ):
+        _, res = calibrate_adapter(prov, inputs, chrom_sizes, chunk_size=cs)
+        assert np.array_equal(res.sites, ref.sites), label
+        assert np.allclose(res.enrichment_raw, ref.enrichment_raw, equal_nan=True, rtol=1e-12, atol=1e-12), label
+        assert np.allclose(res.enrichment_capped, ref.enrichment_capped, equal_nan=True, rtol=1e-12, atol=1e-12), label
+        assert res.tiers == ref.tiers, label
+        assert res.base_threshold == ref.base_threshold, label

@@ -335,6 +335,8 @@ CALIBRATION_MIN_BG = 10.0
 CALIBRATION_CAP_QUANTILE = 0.999
 #: Floor on the calibration per-site cap so sparse tracks still separate spikes.
 CALIBRATION_CAP_MIN = 5.0
+#: Chunk size (bp) for streaming bigWig reads during calibration (keeps peak RAM ~1-2 GB).
+CALIBRATION_CHUNK_SIZE = 1 << 24
 
 _EXACT_CLASS_SPEC = ((0, 3), (1, 4), (2, 5), (3, 6), (4, 7), (5, 8), (6, 10))
 _MM1_CLASS_SPEC = ((7, 5), (8, 8), (9, 10))
@@ -442,11 +444,16 @@ class CalibrationResult:
 
 def _provider_tables_for_chrom(provider, chrom, length):
     """``[(strand, {"starts": int64, "lengths": int8})]`` for a whole chromosome."""
+    return _provider_tables_for_region(provider, chrom, 0, length, STRANDS)
+
+
+def _provider_tables_for_region(provider, chrom, start, end, strands):
+    """``[(strand, {"starts": int64, "lengths": int8})]`` for windows starting in ``[start, end)``."""
     cache = getattr(provider, "_site_cache", None)
     if cache is not None and cache.has(chrom):
-        return cache.region(chrom, 0, length, STRANDS)
-    found = provider._candidates(chrom, 0, length, STRANDS)
-    return [(s, {"starts": found[s][0], "lengths": found[s][1]}) for s in STRANDS]
+        return cache.region(chrom, int(start), int(end), strands)
+    found = provider._candidates(chrom, int(start), int(end), strands)
+    return [(s, {"starts": found[s][0], "lengths": found[s][1]}) for s in strands]
 
 
 def calibrate_adapter(
@@ -458,13 +465,15 @@ def calibrate_adapter(
     numba_threads=1,
     min_enrichment=CALIBRATION_MIN_ENRICHMENT,
     default_min_reads=1,
+    chunk_size=CALIBRATION_CHUNK_SIZE,
     verbose=False,
 ):
     """Measure per-class enrichment on ``in_bw_fnames`` and return ``(calibrated_provider, result)``.
 
-    Reuses ``provider``'s site cache (populating any missing chromosomes once so
-    subsequent correction hits the cache). Only chromosomes present in
-    ``chrom_sizes`` are scanned.
+    Streams bigWigs in ``chunk_size`` pieces (default 16 Mb) so peak memory stays
+    bounded regardless of chromosome length or worker count, and reuses
+    ``provider``'s site cache (populating any missing chromosomes once so
+    subsequent correction hits the cache).
     """
     chrom_sizes = [(c, int(n)) for c, n in chrom_sizes]
     chroms = [c for c, _ in chrom_sizes]
@@ -474,16 +483,22 @@ def calibrate_adapter(
     workers = max(1, min(int(chrom_workers or 1), len(chrom_sizes) or 1))
     strands = STRANDS if provider.both_strands else ("+",)
     k_len = len(provider.adapter)
+    src = int(source)
+    piece = int(chunk_size) if chunk_size else (1 << 60)
 
-    # Pass 1: estimate per-site cap from subsampled nonzero values across chroms.
+    # Pass 1: estimate per-site cap from subsampled nonzero values (streamed in chunks).
     def _sample_nz(item):
-        chrom, _ = item
+        chrom, length = item
         out = []
         for s in strands:
-            v = np.abs(read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs))
-            nz = v[v > 0]
-            if nz.size:
-                out.append(nz[:: max(1, nz.size // 50_000)] if nz.size > 50_000 else nz)
+            for lo in range(0, length, piece):
+                hi = min(length, lo + piece)
+                v = read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs, start=lo, end=hi)
+                if s == "-":
+                    np.abs(v, out=v)
+                nz = v[v > 0]
+                if nz.size:
+                    out.append(nz[:: max(1, nz.size // 10_000)] if nz.size > 10_000 else nz)
         return out
 
     if workers > 1:
@@ -498,7 +513,7 @@ def calibrate_adapter(
         else float(CALIBRATION_CAP_MIN)
     )
 
-    # Pass 2: accumulate raw & capped artifact/flank sums per match class.
+    # Pass 2: accumulate raw & capped artifact/flank sums per match class in chunks.
     def _chrom_sums(item):
         chrom, length = item
         sv = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
@@ -506,23 +521,34 @@ def calibrate_adapter(
         svc = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
         smc = np.zeros(len(CALIBRATION_CLASSES), dtype=np.float64)
         cnt = np.zeros(len(CALIBRATION_CLASSES), dtype=np.int64)
-        for s, cols in _provider_tables_for_chrom(provider, chrom, length):
-            if s not in strands:
-                continue
-            starts = cols["starts"].astype(np.int64, copy=False)
-            if starts.size == 0:
-                continue
-            anchors = starts if s == "+" else starts + k_len
-            cls = adapter_class_ids(cols["lengths"])
-            sig = np.abs(read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs))
-            a_sv, a_sm, a_svc, a_smc, a_cnt = adapter_class_sums(
-                sig, anchors, cls, int(source), 1 if s == "+" else 0, cap
-            )
-            sv += a_sv
-            sm += a_sm
-            svc += a_svc
-            smc += a_smc
-            cnt += a_cnt
+        for lo in range(0, length, piece):
+            hi = min(length, lo + piece)
+            sig_lo = max(0, lo - src)
+            sig_hi = min(length, hi + src)
+            for s in strands:
+                # Select sites whose anchor falls in [lo, hi) (partitioning the chrom exactly).
+                w_lo = lo if s == "+" else max(0, lo - k_len)
+                w_hi = hi if s == "+" else max(0, hi - k_len)
+                if w_hi <= w_lo:
+                    continue
+                tables = _provider_tables_for_region(provider, chrom, w_lo, w_hi, (s,))
+                cols = dict(tables)[s]
+                starts = cols["starts"].astype(np.int64, copy=False)
+                if starts.size == 0:
+                    continue
+                anchors = starts if s == "+" else starts + k_len
+                cls = adapter_class_ids(cols["lengths"])
+                sig = read_chrom_values(in_bw_fnames[s], chrom, n_jobs=read_jobs, start=sig_lo, end=sig_hi)
+                if s == "-":
+                    np.abs(sig, out=sig)
+                a_sv, a_sm, a_svc, a_smc, a_cnt = adapter_class_sums(
+                    sig, anchors - sig_lo, cls, src, 1 if s == "+" else 0, cap
+                )
+                sv += a_sv
+                sm += a_sm
+                svc += a_svc
+                smc += a_smc
+                cnt += a_cnt
         return sv, sm, svc, smc, cnt
 
     if workers > 1:
